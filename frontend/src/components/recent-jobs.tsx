@@ -28,7 +28,7 @@ export function RecentJobs() {
     <Card>
       <CardHeader>
         <CardTitle>Recent jobs</CardTitle>
-        <CardDescription>Kept in server memory only: restarting the backend clears this list.</CardDescription>
+        <CardDescription>Saved on the server until you delete them.</CardDescription>
       </CardHeader>
       <CardContent>
         {error && <p className="text-sm text-destructive">{error.message}</p>}

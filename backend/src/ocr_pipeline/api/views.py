@@ -5,12 +5,12 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
-from ocr_pipeline.api.jobs import Job, JobStatus
+from ocr_pipeline.api.jobs import CorrectedResult, Job, JobStatus
 from ocr_pipeline.api.options import JobOptions
 from ocr_pipeline.models.document import ExtractedDocument
-from ocr_pipeline.models.extraction import ExtractionResult
+from ocr_pipeline.models.extraction import Correction, ExtractionResult
 
 
 class JobSummary(BaseModel):
@@ -31,18 +31,26 @@ class JobSummary(BaseModel):
             error=job.error,
             created_at=job.created_at,
             updated_at=job.updated_at,
-            page_count=job.document.page_count if job.document else None,
+            page_count=job.page_count,
         )
 
 
 class JobDetail(JobSummary):
     options: JobOptions
     document: ExtractedDocument | None
+    # result.data has the user's corrections applied; original_data is the LLM's output.
     result: ExtractionResult | None
+    original_data: dict[str, Any] | None
+    corrections: list[Correction]
 
     @classmethod
-    def of(cls, job: Job, include_words: bool = False) -> JobDetail:
-        document = job.document
+    def of(
+        cls,
+        job: Job,
+        document: ExtractedDocument | None,
+        result: CorrectedResult | None,
+        include_words: bool = False,
+    ) -> JobDetail:
         if document is not None and not include_words:
             # Word lists are large and only needed for custom highlighting;
             # source boxes are already resolved in result.sources[].verification.
@@ -53,8 +61,15 @@ class JobDetail(JobSummary):
             **JobSummary.of(job).model_dump(),
             options=job.options,
             document=document,
-            result=job.result,
+            result=result.result if result else None,
+            original_data=result.original_data if result else None,
+            corrections=result.corrections if result else [],
         )
+
+
+class CorrectionRequest(BaseModel):
+    field: str = Field(min_length=1, max_length=500)  # JSON path, e.g. "line_items[0].amount"
+    value: str | int | float | bool | None
 
 
 class ProviderInfo(BaseModel):

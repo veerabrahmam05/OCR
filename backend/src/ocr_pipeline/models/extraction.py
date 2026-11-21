@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 from enum import StrEnum
 from typing import Any
 
@@ -58,3 +59,12 @@ class ExtractionResult(BaseModel):
     chunks: int = Field(ge=1)
     input_tokens: int = 0
     output_tokens: int = 0
+
+
+class Correction(BaseModel):
+    """A value the user changed after extraction. The LLM's value is kept as well."""
+
+    field: str  # JSON path, as in SourceRef.field
+    value: Any  # the user's value
+    original_value: Any  # what the LLM extracted
+    corrected_at: datetime

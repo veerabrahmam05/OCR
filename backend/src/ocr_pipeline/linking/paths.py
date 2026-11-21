@@ -59,3 +59,29 @@ def leaf_paths(data: dict) -> list[str]:
 def covers(source_path: str, leaf: str) -> bool:
     """A source for ``line_items[0]`` also covers ``line_items[0].amount``."""
     return leaf == source_path or leaf.startswith(source_path + ".") or leaf.startswith(source_path + "[")
+
+
+def assign(data: dict, path: str, value: Any) -> bool:
+    """Set the value at an existing ``path`` in place; False if the path does not exist."""
+    node: Any = data
+    segments = _SEGMENT.findall(path)
+    for i, (key, index) in enumerate(segments):
+        last = i == len(segments) - 1
+        if key and isinstance(node, dict) and key in node:
+            if last:
+                node[key] = value
+                return True
+            node = node[key]
+        elif index and isinstance(node, list) and int(index) < len(node):
+            if last:
+                node[int(index)] = value
+                return True
+            node = node[int(index)]
+        else:
+            break
+    if _is_free_form(data):
+        for f in data["fields"]:
+            if f["name"] == path:
+                f["value"] = value
+                return True
+    return False

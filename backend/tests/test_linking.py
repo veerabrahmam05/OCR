@@ -13,7 +13,7 @@ from pdf_builders import draw_invoice
 from ocr_pipeline.config import LinkingSettings, load_settings
 from ocr_pipeline.extract import create_engine
 from ocr_pipeline.linking import link_sources
-from ocr_pipeline.linking.paths import covers, leaf_paths, resolve
+from ocr_pipeline.linking.paths import assign, covers, leaf_paths, resolve
 from ocr_pipeline.linking.text import tokens
 from ocr_pipeline.linking.values import dates_in, numbers_in, value_in_text
 from ocr_pipeline.models import ExtractionResult, SourceRef, SourceStatus, Word
@@ -318,3 +318,13 @@ def test_sources_located_on_real_pages(settings, invoice_pdf, page):
     # span that line (OCR boxes are a little tighter than font boxes).
     assert 225 < ty0 < 238 <= ty1 + 3 and ty1 < 245
     assert r.unsourced_fields == []
+
+
+def test_assign_sets_existing_paths_only():
+    data = {"total": 1, "line_items": [{"amount": 2}], "seller": None}
+    assert assign(data, "line_items[0].amount", 5) and data["line_items"][0]["amount"] == 5
+    assert assign(data, "seller", "Acme") and data["seller"] == "Acme"
+    assert not assign(data, "line_items[3].amount", 1)
+    assert not assign(data, "missing", 1)
+    free = {"fields": [{"name": "Invoice no.", "value": "A"}]}
+    assert assign(free, "Invoice no.", "B") and free["fields"][0]["value"] == "B"

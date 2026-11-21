@@ -7,13 +7,29 @@ from contextlib import asynccontextmanager
 from typing import get_args
 
 import pymupdf
-from fastapi import FastAPI, File, Form, HTTPException, Query, Response, UploadFile, status
+from fastapi import (
+    FastAPI,
+    File,
+    Form,
+    HTTPException,
+    Query,
+    Response,
+    UploadFile,
+    status,
+)
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import ValidationError
 
-from ocr_pipeline.api.jobs import PDF_LOCK, JobManager, JobStoreFull, ProviderFactory
+from ocr_pipeline.api.jobs import PDF_LOCK, JobManager, ProviderFactory
 from ocr_pipeline.api.options import JobOptions
-from ocr_pipeline.api.views import JobDetail, JobSummary, ProviderInfo, SchemaInfo, SettingsView
+from ocr_pipeline.api.views import (
+    CorrectionRequest,
+    JobDetail,
+    JobSummary,
+    ProviderInfo,
+    SchemaInfo,
+    SettingsView,
+)
 from ocr_pipeline.config import (
     AnthropicSettings,
     DateOrder,
@@ -24,6 +40,7 @@ from ocr_pipeline.config import (
 from ocr_pipeline.extract import OcrEngine
 from ocr_pipeline.llm import create_provider
 from ocr_pipeline.schemas import BUILTIN_SCHEMAS
+
 
 def create_app(
     settings: Settings | None = None,
@@ -43,7 +60,7 @@ def create_app(
     app.add_middleware(
         CORSMiddleware,
         allow_origins=settings.api.cors_origins,
-        allow_methods=["GET", "POST", "DELETE"],
+        allow_methods=["GET", "POST", "PUT", "DELETE"],
         allow_headers=["*"],
     )
 
@@ -108,8 +125,6 @@ def create_app(
 
         try:
             job = manager.submit(file.filename or "upload.pdf", data, opts)
-        except JobStoreFull as e:
-            raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, str(e)) from e
         except ValueError as e:  # provider misconfiguration, e.g. no Ollama model set
             raise HTTPException(status.HTTP_400_BAD_REQUEST, str(e)) from e
         return JobSummary.of(job)
@@ -118,9 +133,36 @@ def create_app(
     def list_jobs() -> list[JobSummary]:
         return [JobSummary.of(j) for j in manager.list()]
 
+    def detail(job, include_words: bool = False) -> JobDetail:
+        return JobDetail.of(job, manager.document(job), manager.result(job), include_words)
+
     @app.get("/jobs/{job_id}", response_model=JobDetail)
     def job_detail(job_id: str, include_words: bool = False) -> JobDetail:
-        return JobDetail.of(get_job(job_id), include_words)
+        return detail(get_job(job_id), include_words)
+
+    @app.put("/jobs/{job_id}/corrections", response_model=JobDetail)
+    def correct_field(job_id: str, body: CorrectionRequest) -> JobDetail:
+        """Correct one extracted value. The whole data must still match the job's schema."""
+        job = get_job(job_id)
+        try:
+            manager.correct(job, body.field, body.value)
+        except RuntimeError as e:
+            raise HTTPException(status.HTTP_409_CONFLICT, str(e)) from e
+        except ValueError as e:
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(e)) from e
+        return detail(job)
+
+    @app.delete("/jobs/{job_id}/corrections", response_model=JobDetail)
+    def revert_field(job_id: str, field: str = Query(..., min_length=1)) -> JobDetail:
+        """Undo the correction of one field: it shows the extracted value again."""
+        job = get_job(job_id)
+        try:
+            reverted = manager.revert(job, field)
+        except RuntimeError as e:
+            raise HTTPException(status.HTTP_409_CONFLICT, str(e)) from e
+        if not reverted:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, f"{field!r} has no correction")
+        return detail(job)
 
     @app.delete("/jobs/{job_id}", status_code=status.HTTP_204_NO_CONTENT)
     def delete_job(job_id: str) -> Response:
@@ -143,12 +185,13 @@ def create_app(
         """
         job = get_job(job_id)
         # Available once text extraction finished, even if the LLM step later failed.
-        if job.processed_pdf is None or job.document is None:
+        path = manager.processed_pdf_path(job)
+        if path is None or job.page_count is None:
             raise HTTPException(status.HTTP_409_CONFLICT, f"page images not ready (status: {job.status})")
-        if not 1 <= page_number <= job.document.page_count:
+        if not 1 <= page_number <= job.page_count:
             raise HTTPException(status.HTTP_404_NOT_FOUND, "page not found")
         dpi = min(dpi, settings.api.page_image_max_dpi)
-        with PDF_LOCK, pymupdf.open(stream=job.processed_pdf, filetype="pdf") as doc:
+        with PDF_LOCK, pymupdf.open(path) as doc:
             png = doc[page_number - 1].get_pixmap(dpi=dpi).tobytes("png")
         return Response(content=png, media_type="image/png", headers={"Cache-Control": "private, max-age=3600"})
 

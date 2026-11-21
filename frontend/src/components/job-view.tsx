@@ -22,7 +22,7 @@ const STAGES: JobStatus[] = ["queued", "classifying", "extracting_text", "extrac
 
 export function JobView({ params }: { params: Promise<{ id: string }> }) {
   const { id } = use(params)
-  const { data: job, error } = usePolling(
+  const { data: job, error, setData } = usePolling(
     () => api.job(id),
     1000,
     (j) => !j || !FINISHED.includes(j.status),
@@ -37,7 +37,7 @@ export function JobView({ params }: { params: Promise<{ id: string }> }) {
       <Alert variant="destructive">
         <AlertTitle>{gone ? "Job not found" : "Could not load the job"}</AlertTitle>
         <AlertDescription>
-          {gone ? "Jobs are kept in server memory only; the backend may have restarted." : error.message}{" "}
+          {gone ? "It may have been deleted." : error.message}{" "}
           <Link href="/" className="underline">
             Start a new extraction
           </Link>
@@ -50,6 +50,13 @@ export function JobView({ params }: { params: Promise<{ id: string }> }) {
   const select = (s: SourceRef) => {
     setSelected(s)
     setPage(s.verification?.page ?? s.page)
+  }
+  // A correction returns the whole job: keep the same source selected in the new copy.
+  const replaceJob = (next: JobDetail) => {
+    setData(next)
+    setSelected(
+      (prev) => prev && (next.result?.sources.find((s) => s.field === prev.field && s.quote === prev.quote) ?? null),
+    )
   }
   const pages = job.document?.pages ?? []
   const current = pages.find((p) => p.page_number === page)
@@ -101,7 +108,14 @@ export function JobView({ params }: { params: Promise<{ id: string }> }) {
 
                 <TabsContent value="data" className="pt-3">
                   {job.result ? (
-                    <DataPanel result={job.result} selected={selected} onSelect={select} />
+                    <DataPanel
+                      jobId={job.id}
+                      result={job.result}
+                      corrections={job.corrections}
+                      selected={selected}
+                      onSelect={select}
+                      onJobChange={replaceJob}
+                    />
                   ) : !job.options.extract_data ? (
                     <p className="text-sm text-muted-foreground">
                       Text-only job: no data was extracted. See the page text tab.
@@ -177,7 +191,11 @@ function Header({ job }: { job: JobDetail }) {
 }
 
 function download(job: JobDetail) {
-  const blob = new Blob([JSON.stringify(job.result, null, 2)], { type: "application/json" })
+  // data has the corrections applied; original_data and corrections keep the audit trail.
+  const content = job.corrections.length
+    ? { ...job.result, original_data: job.original_data, corrections: job.corrections }
+    : job.result
+  const blob = new Blob([JSON.stringify(content, null, 2)], { type: "application/json" })
   const url = URL.createObjectURL(blob)
   const a = document.createElement("a")
   a.href = url

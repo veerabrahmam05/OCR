@@ -53,5 +53,6 @@ export function usePolling<T>(
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [intervalMs, tick, ...deps])
 
-  return { data, error, refresh: () => setTick((t) => t + 1) }
+  // setData replaces the data locally, e.g. with a response to an edit.
+  return { data, error, setData, refresh: () => setTick((t) => t + 1) }
 }

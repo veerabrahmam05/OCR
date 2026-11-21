@@ -112,11 +112,23 @@ export interface JobSummary {
   page_count: number | null
 }
 
+export interface Correction {
+  field: string
+  value: unknown
+  original_value: unknown
+  corrected_at: string
+}
+
 export interface JobDetail extends JobSummary {
   options: JobOptions
   document: ExtractedDocument | null
+  /** `result.data` has the user's corrections applied; `original_data` is the LLM's output. */
   result: ExtractionResult | null
+  original_data: Record<string, unknown> | null
+  corrections: Correction[]
 }
+
+export type CorrectionValue = string | number | boolean | null
 
 export interface ProviderInfo {
   name: Provider

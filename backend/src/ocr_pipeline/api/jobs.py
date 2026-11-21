@@ -1,28 +1,43 @@
-"""In-memory job store and background runner.
+"""Job manager: persistent job store, background runner and user corrections.
 
-Jobs live only in this process: a restart loses them. PyMuPDF is not thread-safe,
-so every PDF operation (reading, OCR, rendering) holds ``PDF_LOCK``; LLM calls run
-outside it so several jobs can wait on the network at once.
+Jobs survive restarts (see ``store.py``). Jobs that were still running when the
+server stopped are queued again from their original PDF. PyMuPDF is not
+thread-safe, so every PDF operation (reading, OCR, rendering) holds ``PDF_LOCK``;
+LLM calls run outside it so several jobs can wait on the network at once.
 """
 
 from __future__ import annotations
 
+import copy
 import logging
 import threading
 import uuid
+from collections import OrderedDict
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
+from pathlib import Path
+from typing import Any
 
 from ocr_pipeline.api.options import JobOptions, apply_options
+from ocr_pipeline.api.store import (
+    DOCUMENT_JSON,
+    ORIGINAL_PDF,
+    PROCESSED_PDF,
+    RESULT_JSON,
+    JobRow,
+    JobStore,
+)
 from ocr_pipeline.config import LLMSettings, Settings
 from ocr_pipeline.extract import OcrEngine, create_engine
 from ocr_pipeline.linking import link_sources
+from ocr_pipeline.linking.paths import assign, resolve
 from ocr_pipeline.llm import LLMProvider, create_provider, extract
+from ocr_pipeline.llm.schema import FREE_FORM_SCHEMA, TargetSchema
 from ocr_pipeline.models.document import ExtractedDocument
-from ocr_pipeline.models.extraction import ExtractionResult
+from ocr_pipeline.models.extraction import Correction, ExtractionResult
 from ocr_pipeline.pipeline import read_pdf
 
 log = logging.getLogger(__name__)
@@ -30,6 +45,8 @@ log = logging.getLogger(__name__)
 PDF_LOCK = threading.RLock()
 
 ProviderFactory = Callable[[LLMSettings], LLMProvider]
+
+_CACHE_SIZE = 16  # parsed documents/results kept in memory
 
 
 class JobStatus(StrEnum):
@@ -52,26 +69,36 @@ def _now() -> datetime:
 
 @dataclass
 class Job:
+    """What is kept in memory per job; PDFs, text and results are on disk."""
+
     id: str
     filename: str
     options: JobOptions
     settings: Settings
-    pdf: bytes | None  # original upload; released once text extraction is done
     status: JobStatus = JobStatus.QUEUED
     error: str | None = None
+    page_count: int | None = None
     created_at: datetime = field(default_factory=_now)
     updated_at: datetime = field(default_factory=_now)
-    document: ExtractedDocument | None = None
-    result: ExtractionResult | None = None
-    processed_pdf: bytes | None = None  # OCR'd, unrotated copy used for page images
 
-    def set_status(self, status: JobStatus | str) -> None:
-        self.status = JobStatus(status)
-        self.updated_at = _now()
+    def row(self) -> JobRow:
+        return JobRow(
+            id=self.id,
+            filename=self.filename,
+            status=self.status.value,
+            error=self.error,
+            options_json=self.options.model_dump_json(),
+            page_count=self.page_count,
+            created_at=self.created_at,
+            updated_at=self.updated_at,
+        )
 
 
-class JobStoreFull(RuntimeError):
-    pass
+@dataclass(frozen=True)
+class CorrectedResult:
+    result: ExtractionResult  # data with the corrections applied
+    original_data: dict[str, Any]  # data as the LLM returned it
+    corrections: list[Correction]
 
 
 class JobManager:
@@ -84,11 +111,15 @@ class JobManager:
         self.settings = settings
         self.provider_factory = provider_factory
         self._engine = engine
+        self.store = JobStore(settings.storage.root)
         self._jobs: dict[str, Job] = {}
-        self._lock = threading.Lock()
+        self._lock = threading.Lock()  # job dict and cache
+        self._correct_lock = threading.Lock()  # one correction at a time
+        self._cache: OrderedDict[tuple[str, str], Any] = OrderedDict()
         self._pool = ThreadPoolExecutor(max_workers=settings.api.workers, thread_name_prefix="job")
+        self._restore()
 
-    # --- store -----------------------------------------------------------------------
+    # --- jobs ------------------------------------------------------------------------
 
     def submit(self, filename: str, pdf: bytes, options: JobOptions) -> Job:
         job_settings = apply_options(self.settings, options)
@@ -98,9 +129,10 @@ class JobManager:
                 self.provider_factory(job_settings.llm)
             except Exception as e:
                 raise ValueError(f"LLM provider {job_settings.llm.provider!r} is not usable: {e}") from e
-        job = Job(id=uuid.uuid4().hex, filename=filename, options=options, settings=job_settings, pdf=pdf)
+        job = Job(id=uuid.uuid4().hex, filename=filename, options=options, settings=job_settings)
+        self.store.write_bytes(job.id, ORIGINAL_PDF, pdf)
+        self.store.save_job(job.row())
         with self._lock:
-            self._evict_if_full()
             self._jobs[job.id] = job
         self._pool.submit(self._run, job)
         return job
@@ -119,17 +151,141 @@ class JobManager:
             if not job.status.finished:
                 raise RuntimeError("job is still running")
             del self._jobs[job_id]
-            return True
-
-    def _evict_if_full(self) -> None:
-        while len(self._jobs) >= self.settings.api.max_jobs:
-            finished = [j for j in self._jobs.values() if j.status.finished]
-            if not finished:
-                raise JobStoreFull("too many jobs in progress; try again later")
-            del self._jobs[min(finished, key=lambda j: j.updated_at).id]
+            for kind in (DOCUMENT_JSON, RESULT_JSON):
+                self._cache.pop((job_id, kind), None)
+        self.store.delete_job(job_id)
+        return True
 
     def shutdown(self) -> None:
+        # The store stays open: a job still running may record its final status.
         self._pool.shutdown(wait=False, cancel_futures=True)
+
+    def _restore(self) -> None:
+        """Load stored jobs; queue again the ones a restart interrupted."""
+        for row in self.store.load_jobs():
+            options = JobOptions.model_validate_json(row.options_json)
+            job = Job(
+                id=row.id,
+                filename=row.filename,
+                options=options,
+                settings=apply_options(self.settings, options),
+                status=JobStatus(row.status),
+                error=row.error,
+                page_count=row.page_count,
+                created_at=row.created_at,
+                updated_at=row.updated_at,
+            )
+            self._jobs[job.id] = job
+            if job.status.finished:
+                continue
+            if self.store.path(job.id, ORIGINAL_PDF).is_file():
+                log.info("re-queueing job %s interrupted by a restart", job.id)
+                self._update(job, status=JobStatus.QUEUED, error=None)
+                self._pool.submit(self._run, job)
+            else:
+                self._update(job, status=JobStatus.FAILED, error="interrupted by a server restart")
+
+    def _update(self, job: Job, **changes: Any) -> None:
+        for name, value in changes.items():
+            setattr(job, name, JobStatus(value) if name == "status" else value)
+        job.updated_at = _now()
+        self.store.save_job(job.row())
+
+    # --- stored outputs --------------------------------------------------------------
+
+    def _cached[T](self, job_id: str, kind: str, load: Callable[[], T | None]) -> T | None:
+        key = (job_id, kind)
+        with self._lock:
+            if key in self._cache:
+                self._cache.move_to_end(key)
+                return self._cache[key]
+        value = load()
+        if value is not None:  # not cached while missing: it may be written later
+            self._remember(key, value)
+        return value
+
+    def _remember(self, key: tuple[str, str], value: Any) -> None:
+        with self._lock:
+            self._cache[key] = value
+            self._cache.move_to_end(key)
+            while len(self._cache) > _CACHE_SIZE:
+                self._cache.popitem(last=False)
+
+    def document(self, job: Job) -> ExtractedDocument | None:
+        return self._cached(
+            job.id, DOCUMENT_JSON, lambda: self.store.read_model(job.id, DOCUMENT_JSON, ExtractedDocument)
+        )
+
+    def raw_result(self, job: Job) -> ExtractionResult | None:
+        return self._cached(
+            job.id, RESULT_JSON, lambda: self.store.read_model(job.id, RESULT_JSON, ExtractionResult)
+        )
+
+    def processed_pdf_path(self, job: Job) -> Path | None:
+        path = self.store.path(job.id, PROCESSED_PDF)
+        return path if path.is_file() else None
+
+    # --- corrections -----------------------------------------------------------------
+
+    def result(self, job: Job) -> CorrectedResult | None:
+        raw = self.raw_result(job)
+        if raw is None:
+            return None
+        data = copy.deepcopy(raw.data)
+        corrections = []
+        for c in self.store.active_corrections(job.id):
+            found, original = resolve(raw.data, c.field)
+            if found and assign(data, c.field, c.value):
+                corrections.append(
+                    Correction(field=c.field, value=c.value, original_value=original, corrected_at=c.corrected_at)
+                )
+        return CorrectedResult(raw.model_copy(update={"data": data}), raw.data, corrections)
+
+    def correct(self, job: Job, field: str, value: Any) -> None:
+        """Set ``field`` to ``value`` after validating the whole data against the schema.
+
+        Raises RuntimeError if the job has no data yet, ValueError for a bad field or value.
+        """
+        with self._correct_lock:  # validation must see the latest data
+            current = self._current(job)
+            found, old = resolve(current.result.data, field)
+            if not found:
+                raise ValueError(f"no field {field!r} in the extracted data")
+            if isinstance(old, dict | list):
+                raise ValueError(f"{field!r} is not a single value; correct its fields one by one")
+            if isinstance(value, dict | list):
+                raise ValueError("a corrected value must be a string, number, boolean or null")
+
+            data = copy.deepcopy(current.result.data)
+            assign(data, field, value)
+            schema = TargetSchema(job.options.target_schema() or FREE_FORM_SCHEMA)
+            cleaned = schema.validate(data)  # raises ValueError with the reason
+            # Keep the schema's coerced form, e.g. "410.5" -> 410.5 for a number field.
+            found_clean, coerced = resolve(cleaned, field)
+            if found_clean:
+                value = coerced
+
+            _, original = resolve(current.original_data, field)
+            if value == original and type(value) is type(original):
+                action = "revert"  # back to the extracted value: no correction left
+            else:
+                action = "set"
+            self.store.add_correction(job.id, field, action, old, value, _now())
+
+    def revert(self, job: Job, field: str) -> bool:
+        with self._correct_lock:
+            current = self._current(job)
+            correction = next((c for c in current.corrections if c.field == field), None)
+            if correction is None:
+                return False
+            self.store.add_correction(job.id, field, "revert", correction.value, correction.original_value, _now())
+            return True
+
+    def _current(self, job: Job) -> CorrectedResult:
+        current = self.result(job) if job.status == JobStatus.DONE else None
+        if current is None:
+            raise RuntimeError(f"job has no extracted data to correct (status: {job.status})")
+        return current
 
     # --- runner ----------------------------------------------------------------------
 
@@ -143,35 +299,40 @@ class JobManager:
 
     def _run(self, job: Job) -> None:
         try:
+            pdf = self.store.read_bytes(job.id, ORIGINAL_PDF)
+            if pdf is None:
+                raise FileNotFoundError("the uploaded PDF is missing from the job folder")
             with PDF_LOCK:
                 document, processed = read_pdf(
-                    job.pdf,
+                    pdf,
                     job.settings,
                     self._engine_for(job.settings),
-                    on_stage=job.set_status,
+                    on_stage=lambda stage: self._update(job, status=stage),
                     keep_processed_pdf=True,
                 )
-            job.document = document.model_copy(update={"source": job.filename})
-            job.processed_pdf = processed
-            job.pdf = None
+            document = document.model_copy(update={"source": job.filename})
+            self.store.write_bytes(job.id, PROCESSED_PDF, processed)
+            self.store.write_model(job.id, DOCUMENT_JSON, document)
+            self._remember((job.id, DOCUMENT_JSON), document)
+            self._update(job, page_count=document.page_count)
 
             if job.options.extract_data:
-                job.set_status(JobStatus.EXTRACTING_DATA)
+                self._update(job, status=JobStatus.EXTRACTING_DATA)
                 provider = self.provider_factory(job.settings.llm)
                 date_order = job.settings.documents.date_order
                 result = extract(
-                    job.document,
+                    document,
                     provider,
                     job.options.target_schema(),
                     job.options.instructions,
                     job.settings.llm.max_retries,
                     date_order,
                 )
-                job.set_status(JobStatus.LINKING)
-                job.result = link_sources(job.document, result, job.settings.linking, date_order)
-            job.set_status(JobStatus.DONE)
+                self._update(job, status=JobStatus.LINKING)
+                result = link_sources(document, result, job.settings.linking, date_order)
+                self.store.write_model(job.id, RESULT_JSON, result)
+                self._remember((job.id, RESULT_JSON), result)
+            self._update(job, status=JobStatus.DONE)
         except Exception as e:  # report any failure on the job instead of losing it
             log.exception("job %s failed", job.id)
-            job.error = f"{type(e).__name__}: {e}"
-            job.pdf = None
-            job.set_status(JobStatus.FAILED)
+            self._update(job, status=JobStatus.FAILED, error=f"{type(e).__name__}: {e}")

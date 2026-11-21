@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import time
 from pathlib import Path
@@ -13,7 +14,7 @@ from llm_fakes import FakeProvider
 from pdf_builders import add_digital, draw_invoice
 
 from ocr_pipeline.api.app import create_app
-from ocr_pipeline.config import load_settings
+from ocr_pipeline.config import StorageSettings, load_settings
 from ocr_pipeline.extract import create_engine
 from ocr_pipeline.llm.providers.base import LLMRefusal
 
@@ -56,11 +57,15 @@ class Factory:
         return [c["user"] for p in self.providers for c in p.calls]
 
 
+def with_data_dir(settings, path):
+    return settings.model_copy(update={"storage": StorageSettings(data_dir=path)})
+
+
 @pytest.fixture
-def api(base_settings):
+def api(base_settings, tmp_path):
     settings, engine = base_settings
     factory = Factory()
-    with TestClient(create_app(settings, factory, engine)) as client:
+    with TestClient(create_app(with_data_dir(settings, tmp_path), factory, engine)) as client:
         yield client, factory
 
 
@@ -226,9 +231,10 @@ def test_non_pdf_rejected(api):
     assert submit(api[0], b"hello world", "notes.pdf", extract_data=False).status_code == 415
 
 
-def test_too_large_rejected(base_settings, invoice_pdf):
+def test_too_large_rejected(base_settings, invoice_pdf, tmp_path):
     settings, engine = base_settings
-    small = settings.model_copy(update={"api": settings.api.model_copy(update={"max_upload_mb": 0.001})})
+    small = with_data_dir(settings, tmp_path)
+    small = small.model_copy(update={"api": small.api.model_copy(update={"max_upload_mb": 0.001})})
     with TestClient(create_app(small, Factory(), engine)) as client:
         assert submit(client, invoice_pdf, extract_data=False).status_code == 413
 
@@ -254,18 +260,148 @@ def test_list_and_delete(api, invoice_pdf):
     assert client.delete(f"/jobs/{job_id}").status_code == 204
     assert client.get(f"/jobs/{job_id}").status_code == 404
     assert client.delete(f"/jobs/{job_id}").status_code == 404
+    assert not (client.app.state.manager.store.jobs_dir / job_id).exists()  # files removed too
 
 
-def test_oldest_finished_jobs_are_evicted(base_settings):
+# --- persistence --------------------------------------------------------------------------
+
+
+def done_invoice_job(client, factory, pdf, reply=INVOICE_REPLY, **options) -> str:
+    factory.replies.append(reply)
+    job = wait(client, submit(client, pdf, **({"schema_name": "invoice"} | options)).json()["id"])
+    assert job["status"] == "done", job["error"]
+    return job["id"]
+
+
+def test_jobs_survive_a_restart(base_settings, invoice_pdf, tmp_path):
     settings, engine = base_settings
-    two = settings.model_copy(update={"api": settings.api.model_copy(update={"max_jobs": 2})})
-    with pymupdf.open() as d:
-        add_digital(d)
-        pdf = d.tobytes()
-    with TestClient(create_app(two, Factory(), engine)) as client:
-        ids = []
-        for _ in range(3):
-            ids.append(submit(client, pdf, extract_data=False).json()["id"])
-            wait(client, ids[-1])
-        remaining = [j["id"] for j in client.get("/jobs").json()]
-        assert remaining == [ids[2], ids[1]]
+    settings = with_data_dir(settings, tmp_path)
+    factory = Factory()
+    with TestClient(create_app(settings, factory, engine)) as client:
+        job_id = done_invoice_job(client, factory, invoice_pdf)
+        before = client.get(f"/jobs/{job_id}").json()
+
+    with TestClient(create_app(settings, Factory(), engine)) as client:
+        assert [j["id"] for j in client.get("/jobs").json()] == [job_id]
+        after = client.get(f"/jobs/{job_id}").json()
+        assert after == before
+        assert client.get(f"/jobs/{job_id}/pages/1/image").status_code == 200
+
+
+def test_interrupted_job_runs_again_after_restart(base_settings, invoice_pdf, tmp_path):
+    settings, engine = base_settings
+    settings = with_data_dir(settings, tmp_path)
+    with TestClient(create_app(settings, Factory(), engine)) as client:
+        job_id = wait(client, submit(client, invoice_pdf, extract_data=False).json()["id"])["id"]
+        manager = client.app.state.manager
+        job = manager.get(job_id)
+        # Simulate a server that stopped mid-OCR.
+        manager.store.save_job(dataclasses.replace(job.row(), status="extracting_text"))
+        (manager.store.jobs_dir / job_id / "document.json").unlink()
+
+    with TestClient(create_app(settings, Factory(), engine)) as client:
+        job = wait(client, job_id)
+        assert job["status"] == "done" and job["error"] is None
+        assert "INV-2026-0042" in job["document"]["pages"][0]["markdown"]
+
+
+# --- corrections --------------------------------------------------------------------------
+
+
+def correct(client, job_id, field, value):
+    return client.put(f"/jobs/{job_id}/corrections", json={"field": field, "value": value})
+
+
+def test_correction_is_applied_and_original_kept(api, invoice_pdf):
+    client, factory = api
+    job_id = done_invoice_job(client, factory, invoice_pdf)
+
+    r = correct(client, job_id, "invoice_number", "INV-2026-0043")
+    assert r.status_code == 200, r.text
+    job = r.json()
+    assert job["result"]["data"]["invoice_number"] == "INV-2026-0043"
+    assert job["original_data"]["invoice_number"] == "INV-2026-0042"
+    [c] = job["corrections"]
+    assert c["field"] == "invoice_number" and c["value"] == "INV-2026-0043"
+    assert c["original_value"] == "INV-2026-0042"
+    assert client.get(f"/jobs/{job_id}").json()["result"]["data"]["invoice_number"] == "INV-2026-0043"
+
+
+def test_correction_value_is_coerced_by_the_schema(api, invoice_pdf):
+    client, factory = api
+    job_id = done_invoice_job(client, factory, invoice_pdf)
+    job = correct(client, job_id, "total", "415.5").json()
+    assert job["result"]["data"]["total"] == 415.5
+    assert job["corrections"][0]["value"] == 415.5
+
+
+@pytest.mark.parametrize(
+    "field, value, message",
+    [
+        ("total", "four hundred", "total"),  # fails the schema
+        ("invoice_date", "next tuesday", "invoice_date"),
+        ("no_such_field", "x", "no field"),
+        ("line_items", "x", "not a single value"),
+    ],
+)
+def test_invalid_corrections_rejected(api, invoice_pdf, field, value, message):
+    client, factory = api
+    job_id = done_invoice_job(client, factory, invoice_pdf)
+    r = correct(client, job_id, field, value)
+    assert r.status_code == 422 and message in r.text
+    assert client.get(f"/jobs/{job_id}").json()["corrections"] == []
+
+
+def test_revert_restores_the_extracted_value(api, invoice_pdf):
+    client, factory = api
+    job_id = done_invoice_job(client, factory, invoice_pdf)
+    correct(client, job_id, "total", 999)
+    correct(client, job_id, "total", 998)  # second change replaces the first
+
+    job = client.get(f"/jobs/{job_id}").json()
+    assert [(c["value"], c["original_value"]) for c in job["corrections"]] == [(998, 410.0)]
+
+    r = client.delete(f"/jobs/{job_id}/corrections", params={"field": "total"})
+    assert r.status_code == 200
+    assert r.json()["result"]["data"]["total"] == 410.0 and r.json()["corrections"] == []
+    assert client.delete(f"/jobs/{job_id}/corrections", params={"field": "total"}).status_code == 404
+    # Every change is kept in the log.
+    assert client.app.state.manager.store.correction_count(job_id) == 3
+
+
+def test_correcting_back_to_the_extracted_value_clears_the_correction(api, invoice_pdf):
+    client, factory = api
+    job_id = done_invoice_job(client, factory, invoice_pdf)
+    correct(client, job_id, "total", 1.0)
+    assert correct(client, job_id, "total", 410).json()["corrections"] == []
+
+
+def test_corrections_survive_a_restart(base_settings, invoice_pdf, tmp_path):
+    settings, engine = base_settings
+    settings = with_data_dir(settings, tmp_path)
+    factory = Factory()
+    with TestClient(create_app(settings, factory, engine)) as client:
+        job_id = done_invoice_job(client, factory, invoice_pdf)
+        correct(client, job_id, "invoice_number", "INV-2026-0043")
+    with TestClient(create_app(settings, Factory(), engine)) as client:
+        job = client.get(f"/jobs/{job_id}").json()
+        assert job["result"]["data"]["invoice_number"] == "INV-2026-0043"
+        assert job["original_data"]["invoice_number"] == "INV-2026-0042"
+
+
+def test_free_form_correction(api, invoice_pdf):
+    client, factory = api
+    reply = {
+        "data": {"fields": [{"name": "invoice_number", "value": "INV-2026-0042"}]},
+        "sources": [{"field": "invoice_number", "page": 1, "quote": "Invoice INV-2026-0042"}],
+    }
+    factory.replies.append(reply)
+    job_id = wait(client, submit(client, invoice_pdf, instructions="the invoice number").json()["id"])["id"]
+    job = correct(client, job_id, "invoice_number", "INV-1").json()
+    assert job["result"]["data"]["fields"][0]["value"] == "INV-1"
+
+
+def test_text_only_job_cannot_be_corrected(api, invoice_pdf):
+    client, _ = api
+    job_id = wait(client, submit(client, invoice_pdf, extract_data=False).json()["id"])["id"]
+    assert correct(client, job_id, "x", "y").status_code == 409

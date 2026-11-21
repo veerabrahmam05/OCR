@@ -11,6 +11,7 @@ from ocr_pipeline.models.document import (
     Word,
 )
 from ocr_pipeline.models.extraction import (
+    Correction,
     ExtractionResult,
     FieldConflict,
     SourceRef,
@@ -19,6 +20,7 @@ from ocr_pipeline.models.extraction import (
 )
 
 __all__ = [
+    "Correction",
     "ExtractionResult",
     "FieldConflict",
     "SourceRef",
