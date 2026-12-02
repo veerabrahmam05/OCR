@@ -124,3 +124,31 @@ def add_scanned(
         write_lines(page, ocr_layer, render_mode=3)  # invisible text, like an OCR layer
     if visible_text:
         page.insert_text((50, 800), visible_text, fontsize=8)
+
+
+def add_photo_scan(
+    doc: pymupdf.Document,
+    draw=lambda p: draw_invoice(p, ruled=True),
+    angle: float = 0,
+    noise: float = 0,
+    quarter: int = 0,
+    seed: int = 0,
+) -> None:
+    """A scan as it comes from a real scanner or phone: grainy, tilted, maybe sideways.
+
+    ``angle`` tilts the picture by a few degrees; ``quarter`` (90/180/270) turns it,
+    a 90/270 turn on a landscape page like a portrait sheet scanned sideways.
+    """
+    import numpy as np
+
+    pix = scan_of(draw)
+    gray = pymupdf.Pixmap(pymupdf.csGRAY, pix)
+    a = np.frombuffer(gray.samples, np.uint8).reshape(gray.height, gray.width).astype(float)
+    if noise:
+        a = np.clip(a + np.random.default_rng(seed).normal(0, noise, a.shape), 0, 255)
+    img = pymupdf.Pixmap(pymupdf.csGRAY, gray.width, gray.height, a.astype(np.uint8).tobytes(), False)
+    with pymupdf.open() as src:
+        src.new_page().insert_image(pymupdf.Rect(0, 0, 595, 842), pixmap=img)
+        sideways = quarter in (90, 270)
+        page = doc.new_page(width=842 if sideways else 595, height=595 if sideways else 842)
+        page.show_pdf_page(page.rect, src, 0, rotate=(quarter + angle) % 360)

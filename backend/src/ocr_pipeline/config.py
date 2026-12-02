@@ -75,6 +75,14 @@ class OcrSettings(BaseModel):
     # Erase table rulings from the OCR image (not the page): Tesseract drops ruled cells.
     remove_table_lines: bool = True
     line_min_length_pt: float = Field(40.0, gt=0)  # shorter dark runs are left alone
+    # Scan clean-up before OCR. A straightened or turned page also replaces the page
+    # image, so the UI shows what was read and highlights line up with it.
+    deskew: bool = True
+    max_skew_degrees: float = Field(10.0, gt=0, le=45)
+    fix_orientation: bool = True  # try 90/180/270 degree turns when the text reads badly
+    orientation_check_below: float = Field(0.5, ge=0, le=1)  # dictionary ratio that triggers it
+    denoise: bool = True
+    binarize: bool = True
 
 
 class ExtractionSettings(BaseModel):
