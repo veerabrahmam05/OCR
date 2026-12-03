@@ -19,12 +19,18 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { Textarea } from "@/components/ui/textarea"
 import { usePolling } from "@/hooks/use-polling"
 import { api } from "@/lib/api"
-import type { DateOrder, JobOptions, Provider, SettingsView } from "@/lib/types"
+import type { DateOrder, JobOptions, PageImages, Provider, SettingsView } from "@/lib/types"
 import { cn } from "@/lib/utils"
 
 type Mode = "builtin" | "custom" | "instructions"
 
 const PROVIDER_LABEL: Record<Provider, string> = { anthropic: "Claude", openai: "OpenAI", ollama: "Ollama (local)" }
+
+const PAGE_IMAGES_LABEL: Record<PageImages, string> = {
+  off: "Off (text only)",
+  scanned: "Scanned pages",
+  all: "All pages",
+}
 
 const DATE_ORDER_LABEL: Record<DateOrder, string> = {
   auto: "Auto (no hint)",
@@ -65,6 +71,7 @@ function Form({ settings }: { settings: SettingsView }) {
   const [threshold, setThreshold] = useState(settings.quality_threshold)
   const [tableFormat, setTableFormat] = useState(settings.default_table_format)
   const [dateOrder, setDateOrder] = useState<DateOrder>(settings.default_date_order)
+  const [pageImages, setPageImages] = useState<PageImages>(settings.default_page_images)
 
   const providerInfo = settings.providers.find((p) => p.name === provider)
   const maxBytes = settings.max_upload_mb * 1024 * 1024
@@ -102,6 +109,7 @@ function Form({ settings }: { settings: SettingsView }) {
     if (instructions.trim()) opts.instructions = instructions.trim()
     if (mode === "instructions" && !opts.instructions) return "Write instructions describing what to extract."
     opts.date_order = dateOrder
+    opts.page_images = pageImages
     opts.provider = provider
     if (model.trim()) opts.model = model.trim()
     if (provider === "anthropic") opts.effort = effort
@@ -343,6 +351,29 @@ function Form({ settings }: { settings: SettingsView }) {
               <p className="text-xs text-muted-foreground">
                 How numeric dates are written, e.g. whether 12/11/2026 is 12 November or 11 December. Tells the
                 model and makes the date check strict.
+              </p>
+            </div>
+            <div className="flex flex-col gap-1.5 sm:col-span-3">
+              <Label>Send page images to the LLM</Label>
+              <Select
+                value={pageImages}
+                onValueChange={(v) => v && setPageImages(v as PageImages)}
+                items={PAGE_IMAGES_LABEL}
+              >
+                <SelectTrigger className="w-full sm:w-1/3">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {settings.page_image_modes.map((m) => (
+                    <SelectItem key={m} value={m}>
+                      {PAGE_IMAGES_LABEL[m]}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+              <p className="text-xs text-muted-foreground">
+                Lets the model see the layout that OCR text loses (tables, label positions). Needs a model that
+                reads images (Ollama: a vision model) and adds roughly 2,500 input tokens per page sent.
               </p>
             </div>
             {provider === "ollama" && !providerInfo?.configured && !model.trim() && (

@@ -13,6 +13,7 @@ from ocr_pipeline.llm.providers.base import (
     LLMRefusal,
     LLMResponse,
     LLMTruncated,
+    PageImage,
 )
 
 # backend/.env holds API keys; real environment variables take precedence.
@@ -42,5 +43,6 @@ __all__ = [
     "LLMRefusal",
     "LLMResponse",
     "LLMTruncated",
+    "PageImage",
     "create_provider",
 ]

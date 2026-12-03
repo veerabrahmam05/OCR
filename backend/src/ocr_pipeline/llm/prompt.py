@@ -26,6 +26,7 @@ page's text that contains the value with enough context to find it unambiguously
   - When all values of a list item come from one table row, give ONE source for the \
 item (field "line_items[0]"), not one per value.
   - Never use a bare number or a single word as the quote.
+- Some pages may also be given as images. Use an image to understand the layout (which value belongs to which label, table rows and columns) and to read what OCR got wrong, but always copy quotes from the page text, never from the image.
 """
 
 
@@ -61,8 +62,15 @@ def user_prompt(
     chunk_count: int,
     free_form: bool,
     date_order: str = "auto",
+    image_pages: list[int] | None = None,
 ) -> str:
     sections: list[str] = []
+    if image_pages:
+        pages_text = ", ".join(map(str, image_pages))
+        sections.append(
+            f"The images attached are pages {pages_text}, in that order. "
+            "The text of every page follows below."
+        )
     if chunk_count > 1:
         first, last = pages[0].page_number, pages[-1].page_number
         sections.append(

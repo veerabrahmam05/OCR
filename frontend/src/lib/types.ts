@@ -98,7 +98,11 @@ export interface JobOptions {
   quality_threshold?: number | null
   table_format?: "markdown" | "html" | null
   date_order?: DateOrder | null
+  page_images?: PageImages | null
 }
+
+/** Which pages are also sent to the LLM as images. */
+export type PageImages = "off" | "scanned" | "all"
 
 export type DateOrder = "auto" | "DMY" | "MDY" | "YMD"
 
@@ -147,6 +151,8 @@ export interface SettingsView {
   schemas: string[]
   date_orders: DateOrder[]
   default_date_order: DateOrder
+  page_image_modes: PageImages[]
+  default_page_images: PageImages
   max_upload_mb: number
   page_image_max_dpi: number
 }

@@ -91,6 +91,8 @@ class SettingsView(BaseModel):
     schemas: list[str]
     date_orders: list[str]
     default_date_order: str
+    page_image_modes: list[str]
+    default_page_images: str
     max_upload_mb: float
     page_image_max_dpi: int
 

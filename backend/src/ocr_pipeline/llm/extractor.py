@@ -3,14 +3,15 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from typing import Any
 
 from pydantic import BaseModel
 
 from ocr_pipeline.llm.prompt import SYSTEM_PROMPT, retry_prompt, user_prompt
-from ocr_pipeline.llm.providers.base import LLMError, LLMProvider
+from ocr_pipeline.llm.providers.base import LLMError, LLMProvider, PageImage
 from ocr_pipeline.llm.schema import FREE_FORM_SCHEMA, TargetSchema, envelope, to_strict_schema
-from ocr_pipeline.models.document import ExtractedDocument, PageContent
+from ocr_pipeline.models.document import ExtractedDocument, ExtractionMethod, PageContent
 from ocr_pipeline.models.extraction import ExtractionResult, FieldConflict, SourceRef
 
 CHARS_PER_TOKEN = 3.5  # conservative estimate; real tokenizers vary by provider
@@ -30,10 +31,27 @@ def input_overhead(wire_schema: dict, instructions: str | None) -> int:
     return PROMPT_OVERHEAD_TOKENS + estimate_tokens(json.dumps(wire_schema) + (instructions or ""))
 
 
-def chunk_pages(pages: list[PageContent], budget: int) -> list[list[PageContent]]:
+def image_pages(document: ExtractedDocument, mode: str) -> list[int]:
+    """Pages to send as images: "scanned" = OCR'd pages, "all" = every page with text."""
+    if mode == "off":
+        return []
+    return [
+        p.page_number
+        for p in document.pages
+        if p.markdown.strip() and (mode == "all" or p.method == ExtractionMethod.OCR)
+    ]
+
+
+def chunk_pages(
+    pages: list[PageContent],
+    budget: int,
+    with_image: frozenset[int] = frozenset(),
+    image_tokens: int = 0,
+) -> list[list[PageContent]]:
     """Group consecutive pages so each group fits ``budget`` estimated tokens.
 
-    Pages are never split or truncated; a single page over budget is an error.
+    Pages in ``with_image`` also cost ``image_tokens``. Pages are never split or
+    truncated; a single page over budget is an error.
     """
     chunks: list[list[PageContent]] = []
     current: list[PageContent] = []
@@ -42,6 +60,8 @@ def chunk_pages(pages: list[PageContent], budget: int) -> list[list[PageContent]
         if not page.markdown.strip():
             continue
         cost = estimate_tokens(page.markdown) + 20  # page tags
+        if page.page_number in with_image:
+            cost += image_tokens
         if cost > budget:
             raise ExtractionError(
                 f"page {page.page_number} alone needs ~{cost} tokens, over the input budget of "
@@ -105,11 +125,16 @@ def extract(
     instructions: str | None = None,
     max_retries: int = 1,
     date_order: str = "auto",
+    images: Mapping[int, PageImage] | None = None,
+    image_tokens: int = 2500,
 ) -> ExtractionResult:
     """Extract data from ``document`` per ``schema`` and/or free-text ``instructions``.
 
     ``date_order`` ("DMY"/"MDY"/"YMD") tells the model how numeric dates are written.
+    ``images`` (page number -> image) are sent with the pages they belong to; each
+    counts ``image_tokens`` towards the input budget when splitting the document.
     """
+    images = images or {}
     if schema is None and not (instructions and instructions.strip()):
         raise ValueError("give a schema, instructions, or both")
 
@@ -121,7 +146,7 @@ def extract(
     budget = provider.max_input_tokens - input_overhead(wire_schema, instructions)
     if budget <= 0:
         raise ExtractionError("schema and instructions alone exceed the input budget")
-    chunks = chunk_pages(document.pages, budget)
+    chunks = chunk_pages(document.pages, budget, frozenset(images), image_tokens)
     if not chunks:
         raise ExtractionError("the document has no text to extract from")
 
@@ -137,11 +162,14 @@ def extract(
 
     for i, chunk in enumerate(chunks):
         page_numbers = [p.page_number for p in chunk]
-        prompt = user_prompt(chunk, instructions, i, len(chunks), free_form, date_order)
+        chunk_images = [images[n] for n in page_numbers if n in images]
+        prompt = user_prompt(
+            chunk, instructions, i, len(chunks), free_form, date_order, [img.page_number for img in chunk_images]
+        )
         attempt_prompt = prompt
         for attempt in range(max_retries + 1):
             try:
-                response = provider.complete_json(SYSTEM_PROMPT, attempt_prompt, wire_schema)
+                response = provider.complete_json(SYSTEM_PROMPT, attempt_prompt, wire_schema, chunk_images)
             except LLMError as e:
                 raise ExtractionError(f"{provider.name}: {e}") from e
             tokens_in += response.input_tokens

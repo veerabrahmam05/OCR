@@ -52,9 +52,14 @@ class FakeProvider(LLMProvider):
         self.max_output_tokens = 4_000
         self.replies = list(replies)
         self.calls: list[dict[str, Any]] = []
+        self.vision = True
 
-    def complete_json(self, system: str, user: str, schema: dict) -> LLMResponse:
-        self.calls.append({"system": system, "user": user, "schema": schema})
+    def check_images(self) -> None:
+        if not self.vision:
+            raise ValueError("fake model cannot read images")
+
+    def complete_json(self, system: str, user: str, schema: dict, images=()) -> LLMResponse:
+        self.calls.append({"system": system, "user": user, "schema": schema, "images": list(images)})
         reply = self.replies.pop(0)
         if callable(reply):
             reply = reply(user)

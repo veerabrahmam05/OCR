@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 import ollama
 
 from ocr_pipeline.config import OllamaSettings
-from ocr_pipeline.llm.providers.base import LLMProvider, LLMResponse, LLMTruncated
+from ocr_pipeline.llm.providers.base import LLMProvider, LLMResponse, LLMTruncated, PageImage
 
 
 class OllamaProvider(LLMProvider):
@@ -21,14 +23,29 @@ class OllamaProvider(LLMProvider):
         self.max_output_tokens = settings.max_output_tokens
         self.client = client or ollama.Client(host=settings.base_url)
 
-    def complete_json(self, system: str, user: str, schema: dict) -> LLMResponse:
+    def check_images(self) -> None:
+        try:
+            info = self.client.show(self.model)
+        except Exception as e:
+            raise ValueError(f"cannot query Ollama model {self.model!r}: {e}") from e
+        capabilities = getattr(info, "capabilities", None)
+        if capabilities is not None and "vision" not in capabilities:
+            raise ValueError(
+                f"Ollama model {self.model!r} cannot read images (capabilities: "
+                f"{', '.join(capabilities) or 'none'}); use a vision model or set page images to off"
+            )
+
+    def complete_json(
+        self, system: str, user: str, schema: dict, images: Sequence[PageImage] = ()
+    ) -> LLMResponse:
         extra = {} if self.think is None else {"think": self.think}
+        message: dict = {"role": "user", "content": user}
+        if images:
+            # Ollama takes images as a list on the message; the prompt names their pages.
+            message["images"] = [img.data for img in images]
         response = self.client.chat(
             model=self.model,
-            messages=[
-                {"role": "system", "content": system},
-                {"role": "user", "content": user},
-            ],
+            messages=[{"role": "system", "content": system}, message],
             format=schema,
             options={
                 "num_ctx": self.num_ctx,

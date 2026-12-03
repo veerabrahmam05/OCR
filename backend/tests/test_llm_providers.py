@@ -15,7 +15,7 @@ from ocr_pipeline.config import (
 )
 from ocr_pipeline.llm.providers import create_provider
 from ocr_pipeline.llm.providers.anthropic_provider import FALLBACK_BETA, AnthropicProvider
-from ocr_pipeline.llm.providers.base import LLMRefusal, LLMTruncated
+from ocr_pipeline.llm.providers.base import LLMRefusal, LLMTruncated, PageImage
 from ocr_pipeline.llm.providers.ollama_provider import OllamaProvider
 from ocr_pipeline.llm.providers.openai_provider import OpenAIProvider
 
@@ -116,9 +116,13 @@ def test_openai_refusal_and_truncation():
 
 
 class FakeOllama:
-    def __init__(self, done_reason="stop"):
+    def __init__(self, done_reason="stop", capabilities=("completion", "vision")):
         self.kwargs = None
         self.done_reason = done_reason
+        self.capabilities = capabilities
+
+    def show(self, model):
+        return NS(capabilities=list(self.capabilities) if self.capabilities is not None else None)
 
     def chat(self, **kwargs):
         self.kwargs = kwargs
@@ -178,3 +182,49 @@ def test_factory_builds_selected_provider(monkeypatch, provider, cls):
 def test_factory_ollama_without_model_fails_clearly():
     with pytest.raises(ValueError, match="llm.ollama"):
         create_provider(LLMSettings(provider="ollama"))
+
+
+# --- page images ---------------------------------------------------------------------
+
+IMAGES = [PageImage(2, b"\xff\xd8jpeg-2"), PageImage(3, b"\xff\xd8jpeg-3")]
+
+
+def test_anthropic_sends_images_before_the_text():
+    client = FakeAnthropic(claude_message())
+    AnthropicProvider(AnthropicSettings(), client=client).complete_json("sys", "user text", SCHEMA, IMAGES)
+    [message] = client.kwargs["messages"]
+    blocks = message["content"]
+    assert [b["type"] for b in blocks] == ["text", "image", "text", "image", "text"]
+    assert blocks[0]["text"] == "Image of page 2:"
+    assert blocks[1]["source"] == {"type": "base64", "media_type": "image/jpeg", "data": IMAGES[0].base64}
+    assert blocks[-1] == {"type": "text", "text": "user text"}
+
+
+def test_openai_sends_images_as_data_urls():
+    client = FakeOpenAI()
+    OpenAIProvider(OpenAISettings(), client=client).complete_json("sys", "user text", SCHEMA, IMAGES)
+    parts = client.kwargs["messages"][1]["content"]
+    assert [p["type"] for p in parts] == ["text", "image_url", "text", "image_url", "text"]
+    assert parts[1]["image_url"]["url"] == f"data:image/jpeg;base64,{IMAGES[0].base64}"
+    assert parts[-1] == {"type": "text", "text": "user text"}
+
+
+def test_ollama_sends_images_on_the_message():
+    client = FakeOllama()
+    OllamaProvider(OllamaSettings(model="qwen3.5:4b"), client=client).complete_json("s", "u", SCHEMA, IMAGES)
+    user = client.kwargs["messages"][1]
+    assert user["content"] == "u" and user["images"] == [b"\xff\xd8jpeg-2", b"\xff\xd8jpeg-3"]
+
+
+def test_no_images_keeps_plain_text_messages():
+    client = FakeOllama()
+    OllamaProvider(OllamaSettings(model="m"), client=client).complete_json("s", "u", SCHEMA)
+    assert "images" not in client.kwargs["messages"][1]
+
+
+def test_ollama_vision_check():
+    settings = OllamaSettings(model="qwen3.5:4b")
+    OllamaProvider(settings, client=FakeOllama()).check_images()
+    OllamaProvider(settings, client=FakeOllama(capabilities=None)).check_images()  # old server: unknown
+    with pytest.raises(ValueError, match="cannot read images"):
+        OllamaProvider(settings, client=FakeOllama(capabilities=("completion",))).check_images()

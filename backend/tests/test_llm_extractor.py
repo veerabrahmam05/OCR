@@ -9,9 +9,11 @@ from ocr_pipeline.llm.extractor import (
     ExtractionError,
     estimate_tokens,
     extract,
+    image_pages,
     input_overhead,
 )
-from ocr_pipeline.llm.providers.base import LLMRefusal
+from ocr_pipeline.llm.providers.base import LLMRefusal, PageImage
+from ocr_pipeline.models import ExtractionMethod
 from ocr_pipeline.llm.schema import FREE_FORM_SCHEMA, TargetSchema, envelope, to_strict_schema
 from ocr_pipeline.schemas import Invoice
 
@@ -206,3 +208,55 @@ def test_page_bigger_than_budget_is_an_error_not_truncated():
     provider = FakeProvider([], max_input_tokens=one_page_per_chunk(make_document([PAGE1])))
     with pytest.raises(ExtractionError, match="page 1 alone"):
         extract(doc, provider, Invoice)
+
+
+# --- page images ------------------------------------------------------------------
+
+
+def scanned(doc, *page_numbers):
+    """Mark pages as OCR'd."""
+    pages = [
+        p.model_copy(update={"method": ExtractionMethod.OCR}) if p.page_number in page_numbers else p
+        for p in doc.pages
+    ]
+    return doc.model_copy(update={"pages": pages})
+
+
+def test_image_pages_selection():
+    doc = scanned(make_document([PAGE1, PAGE2, "", "text"]), 2, 3)  # page 3: OCR'd but empty
+    assert image_pages(doc, "off") == []
+    assert image_pages(doc, "scanned") == [2]
+    assert image_pages(doc, "all") == [1, 2, 4]
+
+
+def test_images_go_with_their_pages():
+    doc = make_document([PAGE1, PAGE2])
+    images = {2: PageImage(2, b"img2")}
+    provider = FakeProvider([invoice_reply()])
+    extract(doc, provider, Invoice, images=images)
+    [call] = provider.calls
+    assert call["images"] == [images[2]]
+    assert "The images attached are pages 2, in that order." in call["user"]
+    assert "never from the image" in call["system"]
+
+
+def test_without_images_the_prompt_does_not_mention_them():
+    provider = FakeProvider([invoice_reply()])
+    extract(make_document([PAGE1]), provider, Invoice)
+    assert provider.calls[0]["images"] == []
+    assert "images attached" not in provider.calls[0]["user"]
+
+
+def test_image_tokens_count_towards_chunking():
+    doc = make_document([PAGE1, PAGE2])
+    overhead = input_overhead(envelope(TargetSchema(Invoice).strict), None)
+    text_only = overhead + estimate_tokens(PAGE1) + estimate_tokens(PAGE2) + 100
+    images = {1: PageImage(1, b"a"), 2: PageImage(2, b"b")}
+
+    provider = FakeProvider([invoice_reply()], max_input_tokens=text_only)
+    assert extract(doc, provider, Invoice).chunks == 1
+
+    provider = FakeProvider([invoice_reply(), invoice_reply()], max_input_tokens=text_only + 3000)
+    result = extract(doc, provider, Invoice, images=images, image_tokens=2500)
+    assert result.chunks == 2  # two images do not fit with both pages
+    assert [[i.page_number for i in c["images"]] for c in provider.calls] == [[1], [2]]

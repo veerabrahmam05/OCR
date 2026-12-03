@@ -9,10 +9,12 @@ import pymupdf
 from pydantic import BaseModel
 
 from ocr_pipeline.classify import classify_document
-from ocr_pipeline.config import Settings, load_settings
+from ocr_pipeline.config import LLMSettings, Settings, load_settings
 from ocr_pipeline.extract import OcrEngine, create_engine, extract_pages
 from ocr_pipeline.linking import link_sources
 from ocr_pipeline.llm import LLMProvider, create_provider, extract
+from ocr_pipeline.llm.extractor import image_pages
+from ocr_pipeline.llm.providers import PageImage
 from ocr_pipeline.models.document import ExtractedDocument
 from ocr_pipeline.models.extraction import ExtractionResult
 
@@ -80,8 +82,45 @@ def extract_from_pdf(
 ) -> tuple[ExtractedDocument, ExtractionResult]:
     """Full pipeline: PDF -> per-page Markdown -> LLM-extracted data with sources."""
     settings = settings or load_settings()
-    document = process_pdf(source, settings, engine)
+    document, processed = read_pdf(source, settings, engine, keep_processed_pdf=True)
     provider = provider or create_provider(settings.llm)
+    images = page_images_for(document, processed, settings.llm)
+    if images:
+        provider.check_images()
     date_order = settings.documents.date_order
-    result = extract(document, provider, schema, instructions, settings.llm.max_retries, date_order)
+    result = extract(
+        document, provider, schema, instructions, settings.llm.max_retries, date_order,
+        images, settings.llm.image_tokens,
+    )  # fmt: skip
     return document, link_sources(document, result, settings.linking, date_order)
+
+
+def page_images_for(document: ExtractedDocument, processed_pdf: bytes | str | Path, llm: LLMSettings) -> dict[int, PageImage]:
+    """Images of the pages ``llm.page_images`` selects (none when it is "off")."""
+    pages = image_pages(document, llm.page_images)
+    if not pages:
+        return {}
+    return render_page_images(processed_pdf, pages, llm.image_dpi, llm.image_max_side)
+
+
+def render_page_images(
+    pdf: bytes | str | Path,
+    page_numbers: list[int],
+    dpi: int = 150,
+    max_side: int = 1568,
+    jpeg_quality: int = 80,
+) -> dict[int, PageImage]:
+    """JPEG images of the given pages (1-based), for a model to look at.
+
+    Render the processed PDF: OCR'd scans there are already straightened and upright.
+    Not thread-safe (PyMuPDF): callers serialise PDF work.
+    """
+    out: dict[int, PageImage] = {}
+    doc, _ = _open(pdf)
+    with doc:
+        for n in page_numbers:
+            page = doc[n - 1]
+            zoom = min(dpi / 72, max_side / max(page.rect.width, page.rect.height))
+            pix = page.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), alpha=False)
+            out[n] = PageImage(page_number=n, data=pix.tobytes("jpg", jpg_quality=jpeg_quality))
+    return out

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 import anthropic
 
 from ocr_pipeline.config import AnthropicSettings
@@ -10,6 +12,7 @@ from ocr_pipeline.llm.providers.base import (
     LLMRefusal,
     LLMResponse,
     LLMTruncated,
+    PageImage,
 )
 
 # On a safety-classifier decline the API re-runs the request on a fallback model
@@ -28,13 +31,27 @@ class AnthropicProvider(LLMProvider):
         # Credentials resolve from ANTHROPIC_API_KEY (or an `ant auth login` profile).
         self.client = client or anthropic.Anthropic()
 
-    def complete_json(self, system: str, user: str, schema: dict) -> LLMResponse:
+    def complete_json(
+        self, system: str, user: str, schema: dict, images: Sequence[PageImage] = ()
+    ) -> LLMResponse:
+        content: str | list[dict] = user
+        if images:
+            content = []
+            for img in images:
+                content.append({"type": "text", "text": f"Image of page {img.page_number}:"})
+                content.append(
+                    {
+                        "type": "image",
+                        "source": {"type": "base64", "media_type": img.media_type, "data": img.base64},
+                    }
+                )
+            content.append({"type": "text", "text": user})
         # Streamed: documents can be long and max_tokens is high.
         with self.client.beta.messages.stream(
             model=self.model,
             max_tokens=self.max_output_tokens,
             system=system,
-            messages=[{"role": "user", "content": user}],
+            messages=[{"role": "user", "content": content}],
             output_config={
                 "effort": self.effort,
                 "format": {"type": "json_schema", "schema": schema},

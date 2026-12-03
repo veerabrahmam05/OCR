@@ -11,7 +11,7 @@ import pymupdf
 import pytest
 from fastapi.testclient import TestClient
 from llm_fakes import FakeProvider
-from pdf_builders import add_digital, draw_invoice
+from pdf_builders import add_digital, add_scanned, draw_invoice
 
 from ocr_pipeline.api.app import create_app
 from ocr_pipeline.config import StorageSettings, load_settings
@@ -405,3 +405,54 @@ def test_text_only_job_cannot_be_corrected(api, invoice_pdf):
     client, _ = api
     job_id = wait(client, submit(client, invoice_pdf, extract_data=False).json()["id"])["id"]
     assert correct(client, job_id, "x", "y").status_code == 409
+
+
+# --- page images ----------------------------------------------------------------------------
+
+
+@pytest.fixture(scope="module")
+def mixed_pdf() -> bytes:
+    with pymupdf.open() as d:
+        draw_invoice(d.new_page())  # digital
+        add_scanned(d)  # scanned
+        return d.tobytes()
+
+
+@pytest.mark.parametrize("mode, pages", [(None, [2]), ("scanned", [2]), ("all", [1, 2]), ("off", [])])
+def test_page_images_reach_the_llm(api, mixed_pdf, mode, pages):
+    client, factory = api
+    factory.replies.append(INVOICE_REPLY)
+    options = {"schema_name": "invoice"} | ({"page_images": mode} if mode else {})
+    job = wait(client, submit(client, mixed_pdf, **options).json()["id"])
+    assert job["status"] == "done", job["error"]
+    [call] = factory.providers[-1].calls
+    assert [i.page_number for i in call["images"]] == pages
+    for image in call["images"]:
+        pix = pymupdf.Pixmap(image.data)
+        assert image.data[:2] == b"\xff\xd8" and max(pix.width, pix.height) <= 1568  # JPEG, capped
+
+
+class BlindFactory(Factory):
+    """Provider factory whose model cannot read images."""
+
+    def __call__(self, llm):
+        provider = super().__call__(llm)
+        provider.vision = False
+        return provider
+
+
+def test_text_only_model_rejected_when_images_wanted(api, mixed_pdf):
+    client, _ = api
+    blind = BlindFactory()
+    blind.replies.append(INVOICE_REPLY)
+    client.app.state.manager.provider_factory = blind
+    r = submit(client, mixed_pdf, schema_name="invoice", provider="ollama")
+    assert r.status_code == 400 and "cannot read images" in r.json()["detail"]
+    r = submit(client, mixed_pdf, schema_name="invoice", provider="ollama", page_images="off")
+    assert r.status_code == 202
+    assert wait(client, r.json()["id"])["status"] == "done"
+
+
+def test_settings_list_page_image_modes(api):
+    s = api[0].get("/settings").json()
+    assert s["page_image_modes"] == ["off", "scanned", "all"] and s["default_page_images"] == "scanned"

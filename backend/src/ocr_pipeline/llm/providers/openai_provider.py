@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 import openai
 
 from ocr_pipeline.config import OpenAISettings
@@ -10,6 +12,7 @@ from ocr_pipeline.llm.providers.base import (
     LLMRefusal,
     LLMResponse,
     LLMTruncated,
+    PageImage,
 )
 
 
@@ -23,12 +26,26 @@ class OpenAIProvider(LLMProvider):
         # Credentials resolve from OPENAI_API_KEY.
         self.client = client or openai.OpenAI(base_url=settings.base_url)
 
-    def complete_json(self, system: str, user: str, schema: dict) -> LLMResponse:
+    def complete_json(
+        self, system: str, user: str, schema: dict, images: Sequence[PageImage] = ()
+    ) -> LLMResponse:
+        content: str | list[dict] = user
+        if images:
+            content = []
+            for img in images:
+                content.append({"type": "text", "text": f"Image of page {img.page_number}:"})
+                content.append(
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": f"data:{img.media_type};base64,{img.base64}", "detail": "high"},
+                    }
+                )
+            content.append({"type": "text", "text": user})
         response = self.client.chat.completions.create(
             model=self.model,
             messages=[
                 {"role": "system", "content": system},
-                {"role": "user", "content": user},
+                {"role": "user", "content": content},
             ],
             max_completion_tokens=self.max_output_tokens,
             response_format={

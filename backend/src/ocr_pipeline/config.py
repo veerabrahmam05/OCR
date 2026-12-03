@@ -139,6 +139,10 @@ class OllamaSettings(ProviderSettings):
         return self
 
 
+# Which pages are also sent to the LLM as images: "scanned" = OCR'd pages only.
+PageImages = Literal["off", "scanned", "all"]
+
+
 class LLMSettings(BaseModel):
     provider: Literal["anthropic", "openai", "ollama"] = "anthropic"
     anthropic: AnthropicSettings = Field(default_factory=AnthropicSettings)
@@ -146,6 +150,12 @@ class LLMSettings(BaseModel):
     ollama: OllamaSettings = Field(default_factory=OllamaSettings)
     # One retry with the validation error fed back to the model.
     max_retries: int = Field(1, ge=0, le=3)
+    # Page images let the model see the layout that OCR text loses. Needs a model
+    # that reads images (all Claude/OpenAI models here; Ollama: a vision model).
+    page_images: PageImages = "scanned"
+    image_dpi: int = Field(150, ge=50, le=300)
+    image_max_side: int = Field(1568, ge=256, le=4096)  # px; larger gets downscaled anyway
+    image_tokens: int = Field(2500, ge=100)  # estimated input tokens per image, for chunking
 
     @property
     def active(self) -> ProviderSettings:

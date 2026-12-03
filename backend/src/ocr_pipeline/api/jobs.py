@@ -38,7 +38,7 @@ from ocr_pipeline.llm import LLMProvider, create_provider, extract
 from ocr_pipeline.llm.schema import FREE_FORM_SCHEMA, TargetSchema
 from ocr_pipeline.models.document import ExtractedDocument
 from ocr_pipeline.models.extraction import Correction, ExtractionResult
-from ocr_pipeline.pipeline import read_pdf
+from ocr_pipeline.pipeline import page_images_for, read_pdf
 
 log = logging.getLogger(__name__)
 
@@ -126,7 +126,9 @@ class JobManager:
         if options.extract_data:
             # Fail fast on configuration problems (e.g. no Ollama model, no credentials).
             try:
-                self.provider_factory(job_settings.llm)
+                provider = self.provider_factory(job_settings.llm)
+                if job_settings.llm.page_images != "off":
+                    provider.check_images()
             except Exception as e:
                 raise ValueError(f"LLM provider {job_settings.llm.provider!r} is not usable: {e}") from e
         job = Job(id=uuid.uuid4().hex, filename=filename, options=options, settings=job_settings)
@@ -318,6 +320,8 @@ class JobManager:
 
             if job.options.extract_data:
                 self._update(job, status=JobStatus.EXTRACTING_DATA)
+                with PDF_LOCK:
+                    images = page_images_for(document, processed, job.settings.llm)
                 provider = self.provider_factory(job.settings.llm)
                 date_order = job.settings.documents.date_order
                 result = extract(
@@ -327,6 +331,8 @@ class JobManager:
                     job.options.instructions,
                     job.settings.llm.max_retries,
                     date_order,
+                    images,
+                    job.settings.llm.image_tokens,
                 )
                 self._update(job, status=JobStatus.LINKING)
                 result = link_sources(document, result, job.settings.linking, date_order)

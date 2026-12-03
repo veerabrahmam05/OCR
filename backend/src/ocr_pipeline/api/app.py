@@ -34,6 +34,7 @@ from ocr_pipeline.config import (
     AnthropicSettings,
     DateOrder,
     ExtractionSettings,
+    PageImages,
     Settings,
     load_settings,
 )
@@ -91,6 +92,8 @@ def create_app(
             schemas=list(BUILTIN_SCHEMAS),
             date_orders=list(get_args(DateOrder)),
             default_date_order=settings.documents.date_order,
+            page_image_modes=list(get_args(PageImages)),
+            default_page_images=settings.llm.page_images,
             max_upload_mb=settings.api.max_upload_mb,
             page_image_max_dpi=settings.api.page_image_max_dpi,
         )
