@@ -207,6 +207,33 @@ def test_load_settings_from_toml(tmp_path):
     assert s.classifier.weights.dictionary == 0.5  # untouched default
 
 
+def test_local_toml_is_applied_on_top_when_found_automatically(tmp_path, monkeypatch):
+    (tmp_path / "default.toml").write_text(
+        "[classifier]\nquality_threshold = 0.7\n"
+        '[llm.ollama]\nbase_url = "http://localhost:11434"\nnum_ctx = 16384\n'
+    )
+    (tmp_path / "local.toml").write_text('[llm.ollama]\nbase_url = "https://example.test"\n')
+    monkeypatch.setenv("OCR_PIPELINE_CONFIG", str(tmp_path / "default.toml"))
+    s = load_settings()
+    assert s.llm.ollama.base_url == "https://example.test"
+    assert s.llm.ollama.num_ctx == 16384 and s.classifier.quality_threshold == 0.7  # kept
+    # An explicit path is taken as is, without local overrides.
+    assert load_settings(tmp_path / "default.toml").llm.ollama.base_url == "http://localhost:11434"
+
+
+def test_local_config_is_ignored_by_git():
+    import subprocess
+    from pathlib import Path
+
+    repo = Path(__file__).parents[2]
+    r = subprocess.run(
+        ["git", "check-ignore", "-q", "backend/config/local.toml"], cwd=repo, capture_output=True
+    )
+    if r.returncode == 128:
+        pytest.skip("not a git checkout")
+    assert r.returncode == 0
+
+
 def test_repo_default_config_is_valid():
     from pathlib import Path
 

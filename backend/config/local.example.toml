@@ -1,0 +1,10 @@
+# Copy to config/local.toml (git-ignored) for settings that belong to this machine
+# only. It is applied on top of default.toml; give only the keys you change.
+
+# [llm]
+# provider = "ollama"
+
+# [llm.ollama]
+# base_url = "https://<your-tunnel>.trycloudflare.com"   # e.g. Ollama on Colab
+# num_ctx = 32768
+# max_input_tokens = 24000

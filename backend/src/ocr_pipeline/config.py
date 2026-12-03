@@ -7,6 +7,10 @@ of them; it is looked up in this order:
 2. the ``OCR_PIPELINE_CONFIG`` environment variable
 3. ``config/default.toml`` relative to the current working directory
 
+When the file is found automatically (2 or 3), a ``local.toml`` next to it is
+applied on top: machine-specific values such as a remote Ollama URL live there,
+outside git. An explicit ``path`` is used exactly as given.
+
 Per-request overrides (e.g. a threshold chosen in the UI) are applied with
 ``settings.model_copy(update=...)`` and never written back to the file.
 """
@@ -207,8 +211,19 @@ class Settings(BaseModel):
     storage: StorageSettings = Field(default_factory=StorageSettings)
 
 
+LOCAL_CONFIG_NAME = "local.toml"
+
+
+def _merge(base: dict, override: dict) -> dict:
+    out = dict(base)
+    for k, v in override.items():
+        out[k] = _merge(out[k], v) if isinstance(v, dict) and isinstance(out.get(k), dict) else v
+    return out
+
+
 def load_settings(path: str | Path | None = None) -> Settings:
     """Load settings, applying the first TOML override file found (see module doc)."""
+    apply_local = path is None
     if path is None:
         env_path = os.environ.get(CONFIG_ENV_VAR)
         if env_path:
@@ -218,5 +233,11 @@ def load_settings(path: str | Path | None = None) -> Settings:
         else:
             return Settings()
 
+    path = Path(path)
     with open(path, "rb") as f:
-        return Settings.model_validate(tomllib.load(f))
+        data = tomllib.load(f)
+    local = path.with_name(LOCAL_CONFIG_NAME)
+    if apply_local and local.is_file() and local.resolve() != path.resolve():
+        with open(local, "rb") as f:
+            data = _merge(data, tomllib.load(f))
+    return Settings.model_validate(data)

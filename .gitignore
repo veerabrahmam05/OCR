@@ -20,6 +20,9 @@ htmlcov/
 # --- Runtime data (uploaded PDFs, job results) -----------------------------
 backend/data/
 
+# --- Machine-specific settings (tunnel URLs etc.) ---------------------------
+backend/config/local.toml
+
 # --- Node / Next.js (frontend) ---------------------------------------------
 node_modules/
 .next/
