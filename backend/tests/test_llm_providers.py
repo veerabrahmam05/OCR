@@ -126,13 +126,14 @@ class FakeOllama:
 
     def chat(self, **kwargs):
         self.kwargs = kwargs
-        return NS(
-            message=NS(content='{"data": {}, "sources": []}'),
-            done_reason=self.done_reason,
-            model="qwen2.5:7b",
-            prompt_eval_count=700,
-            eval_count=40,
+        pieces = ['{"data": ', "{}, ", '"sources": []}']
+        chunks = [NS(message=NS(content=p), done_reason=None, model="qwen2.5:7b",
+                     prompt_eval_count=None, eval_count=None) for p in pieces]  # fmt: skip
+        chunks.append(
+            NS(message=NS(content=""), done_reason=self.done_reason, model="qwen2.5:7b",
+               prompt_eval_count=700, eval_count=40)  # fmt: skip
         )
+        return iter(chunks)
 
 
 def test_ollama_request_shape():
@@ -143,7 +144,9 @@ def test_ollama_request_shape():
     assert kw["format"] == SCHEMA
     assert kw["options"] == {"num_ctx": 16_384, "num_predict": 4_096, "temperature": 0, "presence_penalty": 0}
     assert kw["think"] is False  # off by default
-    assert response.output_tokens == 40
+    assert kw["stream"] is True  # keeps tunnels/proxies from timing out
+    assert response.text == '{"data": {}, "sources": []}'  # chunks joined
+    assert response.output_tokens == 40 and response.input_tokens == 700
 
 
 def test_ollama_think_left_to_model_when_unset():

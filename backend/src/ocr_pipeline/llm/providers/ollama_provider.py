@@ -7,7 +7,12 @@ from collections.abc import Sequence
 import ollama
 
 from ocr_pipeline.config import OllamaSettings
-from ocr_pipeline.llm.providers.base import LLMProvider, LLMResponse, LLMTruncated, PageImage
+from ocr_pipeline.llm.providers.base import (
+    LLMProvider,
+    LLMResponse,
+    LLMTruncated,
+    PageImage,
+)
 
 
 class OllamaProvider(LLMProvider):
@@ -43,7 +48,10 @@ class OllamaProvider(LLMProvider):
         if images:
             # Ollama takes images as a list on the message; the prompt names their pages.
             message["images"] = [img.data for img in images]
-        response = self.client.chat(
+        # Streamed: tokens keep arriving while the model works, so proxies and tunnels
+        # in front of a remote Ollama (e.g. Cloudflare's ~100 s idle limit) do not cut
+        # off a long generation. The last chunk carries the stop reason and counts.
+        stream = self.client.chat(
             model=self.model,
             messages=[{"role": "system", "content": system}, message],
             format=schema,
@@ -55,15 +63,23 @@ class OllamaProvider(LLMProvider):
                 # free to repeat values, e.g. the same amount in a line and the total.
                 "presence_penalty": 0,
             },
+            stream=True,
             **extra,
         )
-        if response.done_reason == "length":
+        parts: list[str] = []
+        last = None
+        for chunk in stream:
+            parts.append(chunk.message.content or "")
+            last = chunk
+        if last is None:
+            raise LLMTruncated("Ollama returned an empty stream")
+        if last.done_reason == "length":
             raise LLMTruncated(
                 f"output hit num_predict={self.max_output_tokens}; raise [llm.ollama].max_output_tokens"
             )
         return LLMResponse(
-            text=response.message.content or "",
-            model=response.model or self.model,
-            input_tokens=response.prompt_eval_count or 0,
-            output_tokens=response.eval_count or 0,
+            text="".join(parts),
+            model=last.model or self.model,
+            input_tokens=last.prompt_eval_count or 0,
+            output_tokens=last.eval_count or 0,
         )

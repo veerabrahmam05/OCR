@@ -10,8 +10,17 @@ from pydantic import BaseModel
 
 from ocr_pipeline.llm.prompt import SYSTEM_PROMPT, retry_prompt, user_prompt
 from ocr_pipeline.llm.providers.base import LLMError, LLMProvider, PageImage
-from ocr_pipeline.llm.schema import FREE_FORM_SCHEMA, TargetSchema, envelope, to_strict_schema
-from ocr_pipeline.models.document import ExtractedDocument, ExtractionMethod, PageContent
+from ocr_pipeline.llm.schema import (
+    FREE_FORM_SCHEMA,
+    TargetSchema,
+    envelope,
+    to_strict_schema,
+)
+from ocr_pipeline.models.document import (
+    ExtractedDocument,
+    ExtractionMethod,
+    PageContent,
+)
 from ocr_pipeline.models.extraction import ExtractionResult, FieldConflict, SourceRef
 
 CHARS_PER_TOKEN = 3.5  # conservative estimate; real tokenizers vary by provider
