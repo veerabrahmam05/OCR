@@ -20,10 +20,10 @@ from fastapi import (
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import ValidationError
 
-from ocr_pipeline.api.jobs import PDF_LOCK, JobManager, ProviderFactory
+from ocr_pipeline.api.jobs import PDF_LOCK, CorrectionError, JobManager, ProviderFactory
 from ocr_pipeline.api.options import JobOptions
 from ocr_pipeline.api.views import (
-    CorrectionRequest,
+    CorrectionBatch,
     JobDetail,
     JobSummary,
     ProviderInfo,
@@ -144,15 +144,21 @@ def create_app(
         return detail(get_job(job_id), include_words)
 
     @app.put("/jobs/{job_id}/corrections", response_model=JobDetail)
-    def correct_field(job_id: str, body: CorrectionRequest) -> JobDetail:
-        """Correct one extracted value. The whole data must still match the job's schema."""
+    def save_corrections(job_id: str, body: CorrectionBatch) -> JobDetail:
+        """Save corrected or filled-in values, all or none.
+
+        The data with every change applied must still match the job's schema. A
+        value equal to the extracted one removes that field's correction. On a 422,
+        ``detail`` lists ``{"loc": [field], "msg": reason}`` per rejected field.
+        """
         job = get_job(job_id)
         try:
-            manager.correct(job, body.field, body.value)
+            manager.correct(job, [(c.field, c.value) for c in body.changes])
         except RuntimeError as e:
             raise HTTPException(status.HTTP_409_CONFLICT, str(e)) from e
-        except ValueError as e:
-            raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(e)) from e
+        except CorrectionError as e:
+            detail_ = [{"loc": [f] if f else [], "msg": m, "type": "correction"} for f, m in e.errors]
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, detail_) from e
         return detail(job)
 
     @app.delete("/jobs/{job_id}/corrections", response_model=JobDetail)

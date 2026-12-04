@@ -61,16 +61,22 @@ def covers(source_path: str, leaf: str) -> bool:
     return leaf == source_path or leaf.startswith(source_path + ".") or leaf.startswith(source_path + "[")
 
 
-def assign(data: dict, path: str, value: Any) -> bool:
-    """Set the value at an existing ``path`` in place; False if the path does not exist."""
+def assign(data: dict, path: str, value: Any, create: bool = False) -> bool:
+    """Set the value at ``path`` in place; False if the path does not exist.
+
+    With ``create``, missing object keys (and null objects) along the path are
+    created; list items never are.
+    """
     node: Any = data
     segments = _SEGMENT.findall(path)
     for i, (key, index) in enumerate(segments):
         last = i == len(segments) - 1
-        if key and isinstance(node, dict) and key in node:
+        if key and isinstance(node, dict) and (key in node or create):
             if last:
                 node[key] = value
                 return True
+            if create and node.get(key) is None:
+                node[key] = {}
             node = node[key]
         elif index and isinstance(node, list) and int(index) < len(node):
             if last:
@@ -85,3 +91,44 @@ def assign(data: dict, path: str, value: Any) -> bool:
                 f["value"] = value
                 return True
     return False
+
+
+def _non_null(schema: dict) -> dict:
+    """The non-null branch of a nullable schema (anyOf [X, null] or type [X, "null"])."""
+    branches = [b for b in schema.get("anyOf", []) if b.get("type") != "null"]
+    if len(branches) == 1:
+        return _non_null(branches[0])
+    t = schema.get("type")
+    if isinstance(t, list):
+        rest = [x for x in t if x != "null"]
+        if len(rest) == 1:
+            return {**schema, "type": rest[0]}
+    return schema
+
+
+def empty_fields(data: dict, schema: dict) -> list[tuple[str, str, str | None]]:
+    """(path, type, format) of every scalar field the schema defines that has no value.
+
+    Walks into objects (even null ones) and existing list items, so a user can fill
+    in what the model left empty; it never proposes new list items. Free-form data
+    lists its entries without a value.
+    """
+    if _is_free_form(data):
+        return [(f["name"], "string", None) for f in data["fields"] if f.get("value") is None]
+    out: list[tuple[str, str, str | None]] = []
+
+    def walk(node: Any, sub: dict, path: str) -> None:
+        sub = _non_null(sub)
+        if "properties" in sub:
+            for k, child in sub["properties"].items():
+                value = node.get(k) if isinstance(node, dict) else None
+                walk(value, child, f"{path}.{k}" if path else k)
+        elif sub.get("type") == "array" or "items" in sub:
+            if isinstance(node, list) and isinstance(sub.get("items"), dict):
+                for i, item in enumerate(node):
+                    walk(item, sub["items"], f"{path}[{i}]")
+        elif node is None and sub.get("type") in ("string", "number", "integer", "boolean"):
+            out.append((path, sub["type"], sub.get("format")))
+
+    walk(data, schema, "")
+    return out

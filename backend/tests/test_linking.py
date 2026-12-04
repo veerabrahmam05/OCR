@@ -13,7 +13,7 @@ from pdf_builders import draw_invoice
 from ocr_pipeline.config import LinkingSettings, load_settings
 from ocr_pipeline.extract import create_engine
 from ocr_pipeline.linking import link_sources
-from ocr_pipeline.linking.paths import assign, covers, leaf_paths, resolve
+from ocr_pipeline.linking.paths import assign, covers, empty_fields, leaf_paths, resolve
 from ocr_pipeline.linking.text import tokens
 from ocr_pipeline.linking.values import dates_in, numbers_in, value_in_text
 from ocr_pipeline.models import ExtractionResult, SourceRef, SourceStatus, Word
@@ -328,3 +328,30 @@ def test_assign_sets_existing_paths_only():
     assert not assign(data, "missing", 1)
     free = {"fields": [{"name": "Invoice no.", "value": "A"}]}
     assert assign(free, "Invoice no.", "B") and free["fields"][0]["value"] == "B"
+
+
+def test_assign_can_create_missing_object_keys():
+    data = {"seller": None, "line_items": []}
+    assert not assign(data, "seller.name", "Acme")
+    assert assign(data, "seller.name", "Acme", create=True) and data["seller"] == {"name": "Acme"}
+    assert not assign(data, "line_items[0].amount", 1, create=True)  # never new list items
+
+
+def test_empty_fields_follow_the_schema():
+    schema = {
+        "type": "object",
+        "properties": {
+            "number": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+            "total": {"type": ["number", "null"]},
+            "party": {"anyOf": [{"type": "object", "properties": {"name": {"type": "string"}}}, {"type": "null"}]},
+            "items": {"type": "array", "items": {"type": "object", "properties": {"qty": {"type": "integer"}}}},
+            "paid": {"type": "boolean"},
+        },
+    }
+    data = {"number": "A1", "total": None, "items": [{"qty": 2}, {"qty": None}]}
+    assert empty_fields(data, schema) == [
+        ("total", "number", None),
+        ("party.name", "string", None),
+        ("items[1].qty", "integer", None),
+        ("paid", "boolean", None),
+    ]

@@ -1,7 +1,15 @@
 "use client"
 
-import { AlertTriangleIcon, CheckIcon, Loader2Icon, PencilIcon, Undo2Icon, XIcon } from "lucide-react"
-import { useState } from "react"
+import {
+  AlertTriangleIcon,
+  CheckIcon,
+  ChevronRightIcon,
+  Loader2Icon,
+  PencilIcon,
+  Undo2Icon,
+  XIcon,
+} from "lucide-react"
+import { useEffect, useState } from "react"
 
 import { SOURCE_STATUS, SourceDot } from "@/components/status-badges"
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
@@ -10,25 +18,113 @@ import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Switch } from "@/components/ui/switch"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
-import { api } from "@/lib/api"
-import { flattenData, formatValue, sourceFor, type FieldRow } from "@/lib/fields"
-import type { Correction, CorrectionValue, ExtractionResult, JobDetail, SourceRef, SourceStatus } from "@/lib/types"
+import { ApiError, api } from "@/lib/api"
+import { flattenData, formatValue, sourceFor } from "@/lib/fields"
+import type {
+  Correction,
+  CorrectionValue,
+  EmptyField,
+  ExtractionResult,
+  JobDetail,
+  SourceRef,
+  SourceStatus,
+} from "@/lib/types"
 import { cn } from "@/lib/utils"
+
+type Kind = "string" | "number" | "boolean" | "date"
 
 interface Props {
   jobId: string
   result: ExtractionResult
   corrections: Correction[]
+  emptyFields: EmptyField[]
   selected: SourceRef | null
   onSelect: (source: SourceRef) => void
   onJobChange: (job: JobDetail) => void
 }
 
-export function DataPanel({ jobId, result, corrections, selected, onSelect, onJobChange }: Props) {
+/**
+ * Extracted values with draft editing: changes stay local ("unsaved") until
+ * "Save corrections" sends them together; the server applies all or none.
+ */
+export function DataPanel({ jobId, result, corrections, emptyFields, selected, onSelect, onJobChange }: Props) {
   const rows = flattenData(result.data)
   const counts = countStatuses(result)
   const byField = new Map(corrections.map((c) => [c.field, c]))
+
+  const [drafts, setDrafts] = useState<Map<string, CorrectionValue>>(new Map())
+  const [errors, setErrors] = useState<Map<string, string>>(new Map())
+  const [formError, setFormError] = useState<string | null>(null)
   const [editing, setEditing] = useState<string | null>(null)
+  const [saving, setSaving] = useState(false)
+  const [showEmpty, setShowEmpty] = useState(false)
+
+  // Warn before closing or reloading the tab with unsaved changes.
+  useEffect(() => {
+    if (!drafts.size) return
+    const warn = (e: BeforeUnloadEvent) => e.preventDefault()
+    window.addEventListener("beforeunload", warn)
+    return () => window.removeEventListener("beforeunload", warn)
+  }, [drafts.size])
+
+  const setDraft = (field: string, value: CorrectionValue, saved: unknown) => {
+    setDrafts((prev) => {
+      const next = new Map(prev)
+      if (value === saved) next.delete(field) // back to what is saved: nothing to send
+      else next.set(field, value)
+      return next
+    })
+    clearError(field)
+  }
+  const dropDraft = (field: string) => {
+    setDrafts((prev) => {
+      const next = new Map(prev)
+      next.delete(field)
+      return next
+    })
+    clearError(field)
+  }
+  const clearError = (field: string) =>
+    setErrors((prev) => {
+      if (!prev.has(field)) return prev
+      const next = new Map(prev)
+      next.delete(field)
+      return next
+    })
+
+  const save = async () => {
+    setSaving(true)
+    setFormError(null)
+    try {
+      const job = await api.saveCorrections(
+        jobId,
+        [...drafts].map(([field, value]) => ({ field, value })),
+      )
+      onJobChange(job)
+      setDrafts(new Map())
+      setErrors(new Map())
+    } catch (e) {
+      const fieldErrors = e instanceof ApiError ? e.fieldErrors() : new Map<string, string>()
+      setErrors(fieldErrors)
+      setFormError(fieldErrors.size ? "Some values were not accepted: fix them and save again." : (e as Error).message)
+    } finally {
+      setSaving(false)
+    }
+  }
+  const discard = () => {
+    setDrafts(new Map())
+    setErrors(new Map())
+    setFormError(null)
+    setEditing(null)
+  }
+
+  const rowProps = (field: string) => ({
+    field,
+    draft: drafts.has(field) ? { value: drafts.get(field)! } : undefined,
+    error: errors.get(field),
+    editing: editing === field,
+    onEdit: (on: boolean) => setEditing(on ? field : null),
+  })
 
   return (
     <div className="flex flex-col gap-4">
@@ -82,29 +178,85 @@ export function DataPanel({ jobId, result, corrections, selected, onSelect, onJo
         <div className="divide-y rounded-lg border">
           {rows.map((row) => {
             const source = sourceFor(row.path, result.sources)
+            const correction = byField.get(row.path)
             return (
               <DataRow
                 key={row.path}
-                jobId={jobId}
-                row={row}
+                {...rowProps(row.path)}
+                saved={row.value}
+                kind={kindOf(row.value)}
                 source={source}
-                correction={byField.get(row.path)}
+                correction={correction}
                 isSelected={!!source && source === selected}
-                editing={editing === row.path}
-                onEdit={(on) => setEditing(on ? row.path : null)}
                 onSelect={onSelect}
-                onJobChange={onJobChange}
+                onDraft={(v) => setDraft(row.path, v, row.value)}
+                onDropDraft={() => dropDraft(row.path)}
+                onRevert={() => setDraft(row.path, correction!.original_value as CorrectionValue, row.value)}
               />
             )
           })}
         </div>
       )}
 
+      {emptyFields.length > 0 && (
+        <div className="flex flex-col gap-2">
+          <button
+            type="button"
+            onClick={() => setShowEmpty((v) => !v)}
+            className="flex items-center gap-1 self-start text-sm text-muted-foreground hover:text-foreground"
+          >
+            <ChevronRightIcon className={cn("size-4 transition-transform", showEmpty && "rotate-90")} />
+            Empty fields ({emptyFields.length})
+            {emptyFields.some((f) => drafts.has(f.field)) && (
+              <Badge variant="outline" className="ml-1 border-amber-500 text-amber-600">
+                unsaved
+              </Badge>
+            )}
+          </button>
+          {showEmpty && (
+            <>
+              <p className="text-xs text-muted-foreground">
+                Fields of the schema the model left empty. Fill in any value it missed.
+              </p>
+              <div className="divide-y rounded-lg border">
+                {emptyFields.map((f) => (
+                  <DataRow
+                    key={f.field}
+                    {...rowProps(f.field)}
+                    saved={null}
+                    kind={f.format === "date" ? "date" : f.type === "boolean" ? "boolean" : f.type === "string" ? "string" : "number"}
+                    onDraft={(v) => setDraft(f.field, v, null)}
+                    onDropDraft={() => dropDraft(f.field)}
+                  />
+                ))}
+              </div>
+            </>
+          )}
+        </div>
+      )}
+
       {corrections.length > 0 && (
         <p className="text-xs text-muted-foreground">
           {corrections.length} value{corrections.length > 1 ? "s" : ""} corrected by hand. The JSON tab and download
-          include the corrections.
+          include saved corrections.
         </p>
+      )}
+
+      {(drafts.size > 0 || formError) && (
+        <div className="sticky bottom-2 z-10 flex flex-wrap items-center gap-3 rounded-lg border border-amber-500/60 bg-background/95 px-3 py-2 shadow-md backdrop-blur">
+          <span className="text-sm">
+            {drafts.size} unsaved change{drafts.size === 1 ? "" : "s"}
+          </span>
+          {formError && <span className="text-xs break-words text-destructive">{formError}</span>}
+          <div className="ml-auto flex gap-2">
+            <Button variant="outline" size="sm" onClick={discard} disabled={saving}>
+              Discard
+            </Button>
+            <Button size="sm" onClick={save} disabled={saving || drafts.size === 0}>
+              {saving && <Loader2Icon className="animate-spin" />} Save corrections
+            </Button>
+          </div>
+        </div>
       )}
 
       {selected?.verification && <SourceDetail source={selected} />}
@@ -117,68 +269,67 @@ export function DataPanel({ jobId, result, corrections, selected, onSelect, onJo
   )
 }
 
-interface RowProps {
-  jobId: string
-  row: FieldRow
-  source: SourceRef | undefined
-  correction: Correction | undefined
-  isSelected: boolean
-  editing: boolean
-  onEdit: (on: boolean) => void
-  onSelect: (source: SourceRef) => void
-  onJobChange: (job: JobDetail) => void
+function kindOf(value: unknown): Kind {
+  if (typeof value === "number") return "number"
+  if (typeof value === "boolean") return "boolean"
+  return "string"
 }
 
-function DataRow({ jobId, row, source, correction, isSelected, editing, onEdit, onSelect, onJobChange }: RowProps) {
-  const [busy, setBusy] = useState(false)
-  const [error, setError] = useState<string | null>(null)
-  const status: SourceStatus | "unsourced" = source?.verification?.status ?? "unsourced"
-  const locatable = !!source?.verification?.boxes.length
-  // The quote need not contain a hand-corrected value: only warn about the model's own values.
-  const valueMissing = !correction && source?.field === row.path && source.verification?.value_found === false
+interface RowProps {
+  field: string
+  saved: unknown // the saved value (null for an empty field)
+  kind: Kind
+  draft?: { value: CorrectionValue }
+  error?: string
+  editing: boolean
+  source?: SourceRef
+  correction?: Correction
+  isSelected?: boolean
+  onEdit: (on: boolean) => void
+  onSelect?: (source: SourceRef) => void
+  onDraft: (value: CorrectionValue) => void
+  onDropDraft: () => void
+  onRevert?: () => void
+}
 
-  const run = async (call: () => Promise<JobDetail>) => {
-    setBusy(true)
-    setError(null)
-    try {
-      onJobChange(await call())
-      onEdit(false)
-    } catch (e) {
-      setError((e as Error).message)
-    } finally {
-      setBusy(false)
-    }
-  }
-  const save = (value: CorrectionValue) => run(() => api.correct(jobId, row.path, value))
-  const revert = () => run(() => api.revertCorrection(jobId, row.path))
+function DataRow(p: RowProps) {
+  const shown = p.draft ? p.draft.value : p.saved
+  const status: SourceStatus | "unsourced" = p.source?.verification?.status ?? "unsourced"
+  const locatable = !!p.source?.verification?.boxes.length
+  // The quote need not contain a hand-corrected value: only warn about the model's own values.
+  const valueMissing =
+    !p.correction && !p.draft && p.source?.field === p.field && p.source.verification?.value_found === false
 
   return (
-    <div className={cn("flex flex-col gap-1 px-3 py-2 text-sm", isSelected && "bg-muted")}>
+    <div className={cn("flex flex-col gap-1 px-3 py-2 text-sm", p.isSelected && "bg-muted", p.draft && "bg-amber-500/5")}>
       <div className="grid grid-cols-[auto_minmax(0,2fr)_minmax(0,3fr)_auto] items-center gap-3">
-        <SourceDot status={status} />
-        <span className="truncate font-mono text-xs text-muted-foreground" title={row.path}>
-          {row.path}
+        <SourceDot status={p.saved == null ? "unsourced" : status} />
+        <span className="truncate font-mono text-xs text-muted-foreground" title={p.field}>
+          {p.field}
         </span>
-        {editing ? (
+        {p.editing ? (
           <ValueEditor
-            initial={row.value}
-            busy={busy}
-            onSave={save}
-            onCancel={() => {
-              setError(null)
-              onEdit(false)
+            initial={shown}
+            kind={p.kind}
+            onSave={(v) => {
+              p.onDraft(v)
+              p.onEdit(false)
             }}
+            onCancel={() => p.onEdit(false)}
           />
         ) : (
           <>
             <button
               type="button"
               disabled={!locatable}
-              onClick={() => source && onSelect(source)}
-              className="truncate rounded text-left enabled:hover:underline disabled:cursor-default"
-              title={locatable ? `${formatValue(row.value)} (show on the page)` : formatValue(row.value)}
+              onClick={() => p.source && p.onSelect?.(p.source)}
+              className={cn(
+                "truncate rounded text-left enabled:hover:underline disabled:cursor-default",
+                shown == null && "text-muted-foreground",
+              )}
+              title={locatable ? `${formatValue(shown)} (show on the page)` : undefined}
             >
-              {formatValue(row.value)}
+              {shown == null ? "—" : formatValue(shown)}
             </button>
             <div className="flex items-center gap-1">
               {valueMissing && (
@@ -186,75 +337,88 @@ function DataRow({ jobId, row, source, correction, isSelected, editing, onEdit, 
                   <TooltipTrigger render={<span />}>
                     <AlertTriangleIcon className="size-4 text-amber-500" />
                   </TooltipTrigger>
-                  <TooltipContent>
-                    The value does not appear in the quoted page text: check it on the page.
-                  </TooltipContent>
+                  <TooltipContent>The value does not appear in the quoted page text: check it on the page.</TooltipContent>
                 </Tooltip>
               )}
-              {correction && (
+              {p.draft ? (
                 <>
                   <Tooltip>
                     <TooltipTrigger render={<span />}>
-                      <Badge variant="secondary">corrected</Badge>
+                      <Badge variant="outline" className="border-amber-500 text-amber-600">
+                        unsaved
+                      </Badge>
                     </TooltipTrigger>
-                    <TooltipContent>Extracted value: {formatValue(correction.original_value)}</TooltipContent>
+                    <TooltipContent>Saved value: {p.saved == null ? "empty" : formatValue(p.saved)}</TooltipContent>
                   </Tooltip>
-                  <Tooltip>
-                    <TooltipTrigger
-                      render={
-                        <Button variant="ghost" size="icon-xs" disabled={busy} onClick={revert} aria-label="Revert" />
-                      }
-                    >
-                      {busy ? <Loader2Icon className="animate-spin" /> : <Undo2Icon />}
-                    </TooltipTrigger>
-                    <TooltipContent>Revert to the extracted value</TooltipContent>
-                  </Tooltip>
+                  <IconButton label="Undo this change" onClick={p.onDropDraft}>
+                    <XIcon />
+                  </IconButton>
                 </>
+              ) : (
+                p.correction && (
+                  <>
+                    <Tooltip>
+                      <TooltipTrigger render={<span />}>
+                        <Badge variant="secondary">corrected</Badge>
+                      </TooltipTrigger>
+                      <TooltipContent>
+                        Extracted value:{" "}
+                        {p.correction.original_value == null ? "empty" : formatValue(p.correction.original_value)}
+                      </TooltipContent>
+                    </Tooltip>
+                    <IconButton label="Revert to the extracted value" onClick={() => p.onRevert?.()}>
+                      <Undo2Icon />
+                    </IconButton>
+                  </>
+                )
               )}
-              <Tooltip>
-                <TooltipTrigger
-                  render={<Button variant="ghost" size="icon-xs" onClick={() => onEdit(true)} aria-label="Edit" />}
-                >
-                  <PencilIcon />
-                </TooltipTrigger>
-                <TooltipContent>Correct this value</TooltipContent>
-              </Tooltip>
+              <IconButton label={p.saved == null ? "Fill in this value" : "Correct this value"} onClick={() => p.onEdit(true)}>
+                <PencilIcon />
+              </IconButton>
             </div>
           </>
         )}
       </div>
-      {error && <p className="pl-6 text-xs break-words text-destructive">{error}</p>}
+      {p.error && <p className="pl-6 text-xs break-words text-destructive">{p.error}</p>}
     </div>
+  )
+}
+
+function IconButton({ label, onClick, children }: { label: string; onClick: () => void; children: React.ReactNode }) {
+  return (
+    <Tooltip>
+      <TooltipTrigger render={<Button variant="ghost" size="icon-xs" onClick={onClick} aria-label={label} />}>
+        {children}
+      </TooltipTrigger>
+      <TooltipContent>{label}</TooltipContent>
+    </Tooltip>
   )
 }
 
 interface EditorProps {
   initial: unknown
-  busy: boolean
+  kind: Kind
   onSave: (value: CorrectionValue) => void
   onCancel: () => void
 }
 
-function ValueEditor({ initial, busy, onSave, onCancel }: EditorProps) {
-  const [text, setText] = useState(String(initial))
+function ValueEditor({ initial, kind, onSave, onCancel }: EditorProps) {
+  const [text, setText] = useState(initial == null ? "" : String(initial))
   const [flag, setFlag] = useState(initial === true)
-  const isBool = typeof initial === "boolean"
-  const isNumber = typeof initial === "number"
-  const empty = !isBool && !text.trim()
+  const empty = kind !== "boolean" && !text.trim()
 
   const submit = () => {
-    if (busy) return
-    if (isBool) return onSave(flag)
+    if (kind === "boolean") return onSave(flag)
     const trimmed = text.trim()
     if (!trimmed) return
     // Numbers go as numbers; anything unparsable is sent as typed, for the server to reject.
     const n = Number(trimmed.replace(/,/g, ""))
-    onSave(isNumber && Number.isFinite(n) ? n : trimmed)
+    onSave(kind === "number" && Number.isFinite(n) ? n : trimmed)
   }
 
   return (
     <div className="col-span-2 flex items-center gap-1">
-      {isBool ? (
+      {kind === "boolean" ? (
         <label className="flex flex-1 items-center gap-2">
           <Switch checked={flag} onCheckedChange={setFlag} />
           {flag ? "yes" : "no"}
@@ -262,9 +426,10 @@ function ValueEditor({ initial, busy, onSave, onCancel }: EditorProps) {
       ) : (
         <Input
           autoFocus
+          type={kind === "date" ? "date" : "text"}
           value={text}
-          inputMode={isNumber ? "decimal" : undefined}
-          aria-label="Corrected value"
+          inputMode={kind === "number" ? "decimal" : undefined}
+          aria-label="Value"
           onChange={(e) => setText(e.target.value)}
           onKeyDown={(e) => {
             if (e.key === "Enter") submit()
@@ -273,10 +438,10 @@ function ValueEditor({ initial, busy, onSave, onCancel }: EditorProps) {
           className="h-7"
         />
       )}
-      <Button variant="ghost" size="icon-xs" disabled={busy || empty} onClick={submit} aria-label="Save">
-        {busy ? <Loader2Icon className="animate-spin" /> : <CheckIcon />}
+      <Button variant="ghost" size="icon-xs" disabled={empty} onClick={submit} aria-label="Keep this change">
+        <CheckIcon />
       </Button>
-      <Button variant="ghost" size="icon-xs" disabled={busy} onClick={onCancel} aria-label="Cancel">
+      <Button variant="ghost" size="icon-xs" onClick={onCancel} aria-label="Cancel">
         <XIcon />
       </Button>
     </div>

@@ -33,7 +33,7 @@ from ocr_pipeline.api.store import (
 from ocr_pipeline.config import LLMSettings, Settings
 from ocr_pipeline.extract import OcrEngine, create_engine
 from ocr_pipeline.linking import link_sources
-from ocr_pipeline.linking.paths import assign, resolve
+from ocr_pipeline.linking.paths import assign, empty_fields, resolve
 from ocr_pipeline.llm import LLMProvider, create_provider, extract
 from ocr_pipeline.llm.schema import FREE_FORM_SCHEMA, TargetSchema
 from ocr_pipeline.models.document import ExtractedDocument
@@ -95,10 +95,26 @@ class Job:
 
 
 @dataclass(frozen=True)
+class EmptyField:
+    field: str  # JSON path
+    type: str  # string | number | integer | boolean
+    format: str | None = None  # e.g. "date"
+
+
+@dataclass(frozen=True)
 class CorrectedResult:
     result: ExtractionResult  # data with the corrections applied
     original_data: dict[str, Any]  # data as the LLM returned it
     corrections: list[Correction]
+    empty_fields: list[EmptyField]  # schema fields still without a value, for filling in
+
+
+class CorrectionError(ValueError):
+    """One or more corrections were rejected; ``errors`` maps fields to reasons."""
+
+    def __init__(self, errors: list[tuple[str | None, str]]):
+        self.errors = errors
+        super().__init__("; ".join(f"{f}: {m}" if f else m for f, m in errors))
 
 
 class JobManager:
@@ -229,6 +245,10 @@ class JobManager:
 
     # --- corrections -----------------------------------------------------------------
 
+    @staticmethod
+    def _schema(job: Job) -> TargetSchema:
+        return TargetSchema(job.options.target_schema() or FREE_FORM_SCHEMA)
+
     def result(self, job: Job) -> CorrectedResult | None:
         raw = self.raw_result(job)
         if raw is None:
@@ -237,42 +257,67 @@ class JobManager:
         corrections = []
         for c in self.store.active_corrections(job.id):
             found, original = resolve(raw.data, c.field)
-            if found and assign(data, c.field, c.value):
+            # A field the model left out entirely is created when it is filled in.
+            if assign(data, c.field, c.value, create=not found):
                 corrections.append(
                     Correction(field=c.field, value=c.value, original_value=original, corrected_at=c.corrected_at)
                 )
-        return CorrectedResult(raw.model_copy(update={"data": data}), raw.data, corrections)
+        empty = [EmptyField(*e) for e in empty_fields(data, self._schema(job).strict)]
+        return CorrectedResult(raw.model_copy(update={"data": data}), raw.data, corrections, empty)
 
-    def correct(self, job: Job, field: str, value: Any) -> None:
-        """Set ``field`` to ``value`` after validating the whole data against the schema.
+    def correct(self, job: Job, changes: list[tuple[str, Any]]) -> None:
+        """Save several corrections at once: all are applied, or none.
 
-        Raises RuntimeError if the job has no data yet, ValueError for a bad field or value.
+        The data with every change applied must match the job's schema. Raises
+        RuntimeError if the job has no data yet, CorrectionError naming the fields
+        that were rejected and why.
         """
+        changes = list(dict(changes).items())  # the last change of a field wins
         with self._correct_lock:  # validation must see the latest data
             current = self._current(job)
-            found, old = resolve(current.result.data, field)
-            if not found:
-                raise ValueError(f"no field {field!r} in the extracted data")
-            if isinstance(old, dict | list):
-                raise ValueError(f"{field!r} is not a single value; correct its fields one by one")
-            if isinstance(value, dict | list):
-                raise ValueError("a corrected value must be a string, number, boolean or null")
+            schema = self._schema(job)
+            fillable = {e.field for e in current.empty_fields}
+            base = current.result.data
 
-            data = copy.deepcopy(current.result.data)
-            assign(data, field, value)
-            schema = TargetSchema(job.options.target_schema() or FREE_FORM_SCHEMA)
-            cleaned = schema.validate(data)  # raises ValueError with the reason
-            # Keep the schema's coerced form, e.g. "410.5" -> 410.5 for a number field.
-            found_clean, coerced = resolve(cleaned, field)
-            if found_clean:
-                value = coerced
+            errors: list[tuple[str | None, str]] = []
+            for field, value in changes:
+                found, old = resolve(base, field)
+                if not found and field not in fillable:
+                    errors.append((field, "no such field in the extracted data or the schema"))
+                elif isinstance(old, dict | list):
+                    errors.append((field, "not a single value; correct its fields one by one"))
+                elif isinstance(value, dict | list):
+                    errors.append((field, "a corrected value must be a string, number, boolean or null"))
+            if errors:
+                raise CorrectionError(errors)
 
-            _, original = resolve(current.original_data, field)
-            if value == original and type(value) is type(original):
-                action = "revert"  # back to the extracted value: no correction left
-            else:
-                action = "set"
-            self.store.add_correction(job.id, field, action, old, value, _now())
+            def apply(data: dict, items: list[tuple[str, Any]]) -> dict:
+                for field, value in items:
+                    assign(data, field, value, create=field in fillable)
+                return data
+
+            try:
+                cleaned = schema.validate(apply(copy.deepcopy(base), changes))
+            except ValueError as e:
+                # Name the culprits: check each change on its own.
+                for field, value in changes:
+                    try:
+                        schema.validate(apply(copy.deepcopy(base), [(field, value)]))
+                    except ValueError as single:
+                        errors.append((field, str(single)))
+                raise CorrectionError(errors or [(None, str(e))]) from e
+
+            now = _now()
+            for field, value in changes:
+                # Keep the schema's coerced form, e.g. "410.5" -> 410.5 for a number field.
+                found_clean, coerced = resolve(cleaned, field)
+                if found_clean:
+                    value = coerced
+                _, old = resolve(base, field)
+                _, original = resolve(current.original_data, field)
+                same = value == original and type(value) is type(original)
+                action = "revert" if same else "set"  # back to the extracted value: no correction left
+                self.store.add_correction(job.id, field, action, old, value, now)
 
     def revert(self, job: Job, field: str) -> bool:
         with self._correct_lock:

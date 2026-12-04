@@ -308,8 +308,13 @@ def test_interrupted_job_runs_again_after_restart(base_settings, invoice_pdf, tm
 # --- corrections --------------------------------------------------------------------------
 
 
+def save(client, job_id, changes: dict):
+    body = {"changes": [{"field": f, "value": v} for f, v in changes.items()]}
+    return client.put(f"/jobs/{job_id}/corrections", json=body)
+
+
 def correct(client, job_id, field, value):
-    return client.put(f"/jobs/{job_id}/corrections", json={"field": field, "value": value})
+    return save(client, job_id, {field: value})
 
 
 def test_correction_is_applied_and_original_kept(api, invoice_pdf):
@@ -340,7 +345,7 @@ def test_correction_value_is_coerced_by_the_schema(api, invoice_pdf):
     [
         ("total", "four hundred", "total"),  # fails the schema
         ("invoice_date", "next tuesday", "invoice_date"),
-        ("no_such_field", "x", "no field"),
+        ("no_such_field", "x", "no such field"),
         ("line_items", "x", "not a single value"),
     ],
 )
@@ -456,3 +461,64 @@ def test_text_only_model_rejected_when_images_wanted(api, mixed_pdf):
 def test_settings_list_page_image_modes(api):
     s = api[0].get("/settings").json()
     assert s["page_image_modes"] == ["off", "scanned", "all"] and s["default_page_images"] == "scanned"
+
+
+
+# --- saving several corrections, filling in empty fields --------------------------------------
+
+
+def test_corrections_are_saved_together_or_not_at_all(api, invoice_pdf):
+    client, factory = api
+    job_id = done_invoice_job(client, factory, invoice_pdf)
+    r = save(client, job_id, {"invoice_number": "INV-9", "total": "lots", "invoice_date": "soon"})
+    assert r.status_code == 422
+    errors = {tuple(d["loc"]): d["msg"] for d in r.json()["detail"]}
+    assert set(errors) == {("total",), ("invoice_date",)}  # the culprits, not the good change
+    assert client.get(f"/jobs/{job_id}").json()["corrections"] == []  # nothing saved
+
+    job = save(client, job_id, {"invoice_number": "INV-9", "total": 411}).json()
+    assert {c["field"] for c in job["corrections"]} == {"invoice_number", "total"}
+
+
+def test_empty_fields_are_listed_and_can_be_filled(api, invoice_pdf):
+    client, factory = api
+    job_id = done_invoice_job(client, factory, invoice_pdf)
+    job = client.get(f"/jobs/{job_id}").json()
+    empty = {e["field"]: (e["type"], e["format"]) for e in job["empty_fields"]}
+    assert empty["invoice_date"] == ("string", "date")
+    assert empty["subtotal"] == ("number", None)
+    assert empty["seller.name"] == ("string", None)  # inside an object the model left null
+    assert "invoice_number" not in empty and "total" not in empty
+
+    job = save(client, job_id, {"seller.name": "Steel Co", "subtotal": "380", "invoice_date": "2026-11-12"}).json()
+    data = job["result"]["data"]
+    assert data["seller"]["name"] == "Steel Co" and data["subtotal"] == 380.0
+    assert data["invoice_date"] == "2026-11-12"
+    filled = {c["field"]: c["original_value"] for c in job["corrections"]}
+    assert filled == {"seller.name": None, "subtotal": None, "invoice_date": None}
+    assert not {"seller.name", "subtotal"} & {e["field"] for e in job["empty_fields"]}
+
+    # Reverting a filled-in field empties it again.
+    job = client.delete(f"/jobs/{job_id}/corrections", params={"field": "seller.name"}).json()
+    assert "seller.name" in {e["field"] for e in job["empty_fields"]}
+
+
+def test_fields_outside_the_schema_cannot_be_added(api, invoice_pdf):
+    client, factory = api
+    job_id = done_invoice_job(client, factory, invoice_pdf)
+    r = save(client, job_id, {"seller.website": "example.test"})
+    assert r.status_code == 422 and "no such field" in r.text
+
+
+def test_free_form_empty_entries_can_be_filled(api, invoice_pdf):
+    client, factory = api
+    reply = {
+        "data": {"fields": [{"name": "po_number", "value": None}]},
+        "sources": [],
+    }
+    factory.replies.append(reply)
+    job_id = wait(client, submit(client, invoice_pdf, instructions="the PO number").json()["id"])["id"]
+    job = client.get(f"/jobs/{job_id}").json()
+    assert job["empty_fields"] == [{"field": "po_number", "type": "string", "format": None}]
+    job = correct(client, job_id, "po_number", "PO-77").json()
+    assert job["result"]["data"]["fields"][0]["value"] == "PO-77" and job["empty_fields"] == []

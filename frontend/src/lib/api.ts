@@ -3,16 +3,30 @@ import type { CorrectionValue, JobDetail, JobOptions, JobSummary, SettingsView }
 // Inlined at build time (NEXT_PUBLIC_*). Set it in frontend/.env.local.
 export const API_URL = (process.env.NEXT_PUBLIC_API_URL ?? "http://127.0.0.1:8000").replace(/\/$/, "")
 
+type ErrorDetail = string | { loc?: (string | number)[]; msg: string }[] | undefined
+
 export class ApiError extends Error {
   constructor(
     public status: number,
     message: string,
+    /** The raw `detail` of a FastAPI error, e.g. per-field validation errors. */
+    public detail?: ErrorDetail,
   ) {
     super(message)
   }
-}
 
-type ErrorDetail = string | { loc?: (string | number)[]; msg: string }[] | undefined
+  /** Field path -> message, for errors whose `loc` names a field. */
+  fieldErrors(): Map<string, string> {
+    const out = new Map<string, string>()
+    if (Array.isArray(this.detail)) {
+      for (const d of this.detail) {
+        const field = d.loc?.[0]
+        if (typeof field === "string") out.set(field, d.msg)
+      }
+    }
+    return out
+  }
+}
 
 function formatDetail(detail: ErrorDetail): string | undefined {
   if (typeof detail === "string") return detail
@@ -41,7 +55,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     } catch {
       // non-JSON error body
     }
-    throw new ApiError(response.status, formatDetail(detail) ?? response.statusText)
+    throw new ApiError(response.status, formatDetail(detail) ?? response.statusText, detail)
   }
   if (response.status === 204) return undefined as T
   return response.json() as Promise<T>
@@ -58,11 +72,12 @@ export const api = {
     body.append("options", JSON.stringify(options))
     return request<JobSummary>("/jobs", { method: "POST", body })
   },
-  correct: (id: string, field: string, value: CorrectionValue) =>
+  /** Save corrections together: all are applied, or none (422 with per-field errors). */
+  saveCorrections: (id: string, changes: { field: string; value: CorrectionValue }[]) =>
     request<JobDetail>(`/jobs/${id}/corrections`, {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ field, value }),
+      body: JSON.stringify({ changes }),
     }),
   revertCorrection: (id: string, field: string) =>
     request<JobDetail>(`/jobs/${id}/corrections?field=${encodeURIComponent(field)}`, { method: "DELETE" }),

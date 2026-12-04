@@ -130,6 +130,14 @@ export interface JobDetail extends JobSummary {
   result: ExtractionResult | null
   original_data: Record<string, unknown> | null
   corrections: Correction[]
+  /** Schema fields still without a value, which the user may fill in. */
+  empty_fields: EmptyField[]
+}
+
+export interface EmptyField {
+  field: string
+  type: "string" | "number" | "integer" | "boolean"
+  format: string | null
 }
 
 export type CorrectionValue = string | number | boolean | null

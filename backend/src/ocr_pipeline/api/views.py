@@ -35,6 +35,14 @@ class JobSummary(BaseModel):
         )
 
 
+class EmptyFieldView(BaseModel):
+    """A schema field without a value that the user may fill in."""
+
+    field: str
+    type: str  # string | number | integer | boolean
+    format: str | None = None  # e.g. "date"
+
+
 class JobDetail(JobSummary):
     options: JobOptions
     document: ExtractedDocument | None
@@ -42,6 +50,7 @@ class JobDetail(JobSummary):
     result: ExtractionResult | None
     original_data: dict[str, Any] | None
     corrections: list[Correction]
+    empty_fields: list[EmptyFieldView]
 
     @classmethod
     def of(
@@ -64,12 +73,19 @@ class JobDetail(JobSummary):
             result=result.result if result else None,
             original_data=result.original_data if result else None,
             corrections=result.corrections if result else [],
+            empty_fields=[EmptyFieldView(**vars(e)) for e in result.empty_fields] if result else [],
         )
 
 
 class CorrectionRequest(BaseModel):
     field: str = Field(min_length=1, max_length=500)  # JSON path, e.g. "line_items[0].amount"
     value: str | int | float | bool | None
+
+
+class CorrectionBatch(BaseModel):
+    """Corrections saved together: all are applied, or none."""
+
+    changes: list[CorrectionRequest] = Field(min_length=1, max_length=500)
 
 
 class ProviderInfo(BaseModel):
