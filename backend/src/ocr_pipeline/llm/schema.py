@@ -28,6 +28,14 @@ _DROP = {
 }  # fmt: skip
 
 
+class DataMismatch(ValueError):
+    """Data does not match the schema. ``messages`` are short, one per problem, for people."""
+
+    def __init__(self, text: str, messages: list[str]):
+        super().__init__(text)
+        self.messages = messages
+
+
 class SchemaError(ValueError):
     pass
 
@@ -136,13 +144,14 @@ class TargetSchema:
             try:
                 return self.model.model_validate(data).model_dump(mode="json")
             except ValidationError as e:
-                raise ValueError(str(e)) from e
+                raise DataMismatch(str(e), [err["msg"] for err in e.errors()]) from e
         errors = sorted(
             jsonschema.Draft202012Validator(self.json_schema).iter_errors(data), key=lambda e: e.path
         )
         if errors:
-            raise ValueError(
-                "; ".join(f"{'/'.join(map(str, e.path)) or '<root>'}: {e.message}" for e in errors[:10])
+            raise DataMismatch(
+                "; ".join(f"{'/'.join(map(str, e.path)) or '<root>'}: {e.message}" for e in errors[:10]),
+                [e.message for e in errors[:10]],
             )
         return data
 

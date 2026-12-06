@@ -54,7 +54,7 @@ export function DataPanel({ jobId, result, corrections, emptyFields, selected, o
 
   const [drafts, setDrafts] = useState<Map<string, CorrectionValue>>(new Map())
   const [errors, setErrors] = useState<Map<string, string>>(new Map())
-  const [formError, setFormError] = useState<string | null>(null)
+  const [formError, setFormError] = useState<string | null>(null) // an error not tied to one field
   const [editing, setEditing] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
   const [showEmpty, setShowEmpty] = useState(false)
@@ -106,7 +106,7 @@ export function DataPanel({ jobId, result, corrections, emptyFields, selected, o
     } catch (e) {
       const fieldErrors = e instanceof ApiError ? e.fieldErrors() : new Map<string, string>()
       setErrors(fieldErrors)
-      setFormError(fieldErrors.size ? "Some values were not accepted: fix them and save again." : (e as Error).message)
+      setFormError(fieldErrors.size ? null : (e as Error).message)
     } finally {
       setSaving(false)
     }
@@ -117,6 +117,9 @@ export function DataPanel({ jobId, result, corrections, emptyFields, selected, o
     setFormError(null)
     setEditing(null)
   }
+
+  // Shown while a rejected value is still unfixed; gone once each one is fixed or undone.
+  const banner = errors.size ? "Some values were not accepted: fix them and save again." : formError
 
   const rowProps = (field: string) => ({
     field,
@@ -242,12 +245,12 @@ export function DataPanel({ jobId, result, corrections, emptyFields, selected, o
         </p>
       )}
 
-      {(drafts.size > 0 || formError) && (
+      {(drafts.size > 0 || banner) && (
         <div className="sticky bottom-2 z-10 flex flex-wrap items-center gap-3 rounded-lg border border-amber-500/60 bg-background/95 px-3 py-2 shadow-md backdrop-blur">
           <span className="text-sm">
             {drafts.size} unsaved change{drafts.size === 1 ? "" : "s"}
           </span>
-          {formError && <span className="text-xs break-words text-destructive">{formError}</span>}
+          {banner && <span className="text-xs break-words text-destructive">{banner}</span>}
           <div className="ml-auto flex gap-2">
             <Button variant="outline" size="sm" onClick={discard} disabled={saving}>
               Discard
@@ -302,7 +305,7 @@ function DataRow(p: RowProps) {
 
   return (
     <div className={cn("flex flex-col gap-1 px-3 py-2 text-sm", p.isSelected && "bg-muted", p.draft && "bg-amber-500/5")}>
-      <div className="grid grid-cols-[auto_minmax(0,2fr)_minmax(0,3fr)_auto] items-center gap-3">
+      <div className="grid grid-cols-[auto_40%_minmax(0,1fr)_auto] items-center gap-3">
         <SourceDot status={p.saved == null ? "unsourced" : status} />
         <span className="truncate font-mono text-xs text-muted-foreground" title={p.field}>
           {p.field}

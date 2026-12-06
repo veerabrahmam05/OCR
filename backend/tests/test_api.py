@@ -474,6 +474,9 @@ def test_corrections_are_saved_together_or_not_at_all(api, invoice_pdf):
     assert r.status_code == 422
     errors = {tuple(d["loc"]): d["msg"] for d in r.json()["detail"]}
     assert set(errors) == {("total",), ("invoice_date",)}  # the culprits, not the good change
+    # Short reasons for people: no model names, echoed input or docs links.
+    assert errors[("total",)].startswith("Input should be a valid number")
+    assert "pydantic" not in errors[("total",)] and "input_value" not in errors[("total",)]
     assert client.get(f"/jobs/{job_id}").json()["corrections"] == []  # nothing saved
 
     job = save(client, job_id, {"invoice_number": "INV-9", "total": 411}).json()

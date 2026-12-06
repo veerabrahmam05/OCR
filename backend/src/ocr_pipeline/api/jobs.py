@@ -35,7 +35,7 @@ from ocr_pipeline.extract import OcrEngine, create_engine
 from ocr_pipeline.linking import link_sources
 from ocr_pipeline.linking.paths import assign, empty_fields, resolve
 from ocr_pipeline.llm import LLMProvider, create_provider, extract
-from ocr_pipeline.llm.schema import FREE_FORM_SCHEMA, TargetSchema
+from ocr_pipeline.llm.schema import FREE_FORM_SCHEMA, DataMismatch, TargetSchema
 from ocr_pipeline.models.document import ExtractedDocument
 from ocr_pipeline.models.extraction import Correction, ExtractionResult
 from ocr_pipeline.pipeline import page_images_for, read_pdf
@@ -107,6 +107,13 @@ class CorrectedResult:
     original_data: dict[str, Any]  # data as the LLM returned it
     corrections: list[Correction]
     empty_fields: list[EmptyField]  # schema fields still without a value, for filling in
+
+
+def _short(error: ValueError) -> str:
+    """A readable reason, without pydantic's model names, input echo and docs links."""
+    if isinstance(error, DataMismatch) and error.messages:
+        return "; ".join(dict.fromkeys(error.messages))
+    return str(error)
 
 
 class CorrectionError(ValueError):
@@ -304,8 +311,8 @@ class JobManager:
                     try:
                         schema.validate(apply(copy.deepcopy(base), [(field, value)]))
                     except ValueError as single:
-                        errors.append((field, str(single)))
-                raise CorrectionError(errors or [(None, str(e))]) from e
+                        errors.append((field, _short(single)))
+                raise CorrectionError(errors or [(None, _short(e))]) from e
 
             now = _now()
             for field, value in changes:
