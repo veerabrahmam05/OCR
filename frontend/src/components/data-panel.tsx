@@ -11,6 +11,7 @@ import {
 } from "lucide-react"
 import { useEffect, useState } from "react"
 
+import { InvoiceChecks } from "@/components/invoice-checks"
 import { SOURCE_STATUS, SourceDot } from "@/components/status-badges"
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import { Badge } from "@/components/ui/badge"
@@ -25,6 +26,7 @@ import type {
   CorrectionValue,
   EmptyField,
   ExtractionResult,
+  InvoiceCheck,
   JobDetail,
   SourceRef,
   SourceStatus,
@@ -38,6 +40,7 @@ interface Props {
   result: ExtractionResult
   corrections: Correction[]
   emptyFields: EmptyField[]
+  invoiceChecks?: InvoiceCheck[] | null
   selected: SourceRef | null
   onSelect: (source: SourceRef) => void
   onJobChange: (job: JobDetail) => void
@@ -47,7 +50,16 @@ interface Props {
  * Extracted values with draft editing: changes stay local ("unsaved") until
  * "Save corrections" sends them together; the server applies all or none.
  */
-export function DataPanel({ jobId, result, corrections, emptyFields, selected, onSelect, onJobChange }: Props) {
+export function DataPanel({
+  jobId,
+  result,
+  corrections,
+  emptyFields,
+  invoiceChecks,
+  selected,
+  onSelect,
+  onJobChange,
+}: Props) {
   const rows = flattenData(result.data)
   const counts = countStatuses(result)
   const byField = new Map(corrections.map((c) => [c.field, c]))
@@ -58,6 +70,22 @@ export function DataPanel({ jobId, result, corrections, emptyFields, selected, o
   const [editing, setEditing] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
   const [showEmpty, setShowEmpty] = useState(false)
+  const [focused, setFocused] = useState<string | null>(null) // a row a check pointed to
+
+  // Bring the row into view once it is rendered (an empty field's section may just have opened).
+  useEffect(() => {
+    if (!focused) return
+    document.getElementById(rowId(focused))?.scrollIntoView({ behavior: "smooth", block: "center" })
+    const timer = setTimeout(() => setFocused(null), 2000)
+    return () => clearTimeout(timer)
+  }, [focused])
+
+  const focusField = (field: string) => {
+    if (emptyFields.some((f) => f.field === field)) setShowEmpty(true)
+    const source = sourceFor(field, result.sources)
+    if (source) onSelect(source)
+    setFocused(field)
+  }
 
   // Warn before closing or reloading the tab with unsaved changes.
   useEffect(() => {
@@ -126,6 +154,7 @@ export function DataPanel({ jobId, result, corrections, emptyFields, selected, o
     draft: drafts.has(field) ? { value: drafts.get(field)! } : undefined,
     error: errors.get(field),
     editing: editing === field,
+    focused: focused === field,
     onEdit: (on: boolean) => setEditing(on ? field : null),
   })
 
@@ -142,6 +171,10 @@ export function DataPanel({ jobId, result, corrections, emptyFields, selected, o
           </Tooltip>
         ))}
       </div>
+
+      {invoiceChecks && (
+        <InvoiceChecks checks={invoiceChecks} stale={drafts.size > 0} onFocusField={focusField} />
+      )}
 
       {result.conflicts.length > 0 && (
         <Alert>
@@ -272,6 +305,8 @@ export function DataPanel({ jobId, result, corrections, emptyFields, selected, o
   )
 }
 
+const rowId = (field: string) => `field-${field}`
+
 function kindOf(value: unknown): Kind {
   if (typeof value === "number") return "number"
   if (typeof value === "boolean") return "boolean"
@@ -285,6 +320,7 @@ interface RowProps {
   draft?: { value: CorrectionValue }
   error?: string
   editing: boolean
+  focused: boolean // briefly highlighted after a check pointed to it
   source?: SourceRef
   correction?: Correction
   isSelected?: boolean
@@ -304,7 +340,15 @@ function DataRow(p: RowProps) {
     !p.correction && !p.draft && p.source?.field === p.field && p.source.verification?.value_found === false
 
   return (
-    <div className={cn("flex flex-col gap-1 px-3 py-2 text-sm", p.isSelected && "bg-muted", p.draft && "bg-amber-500/5")}>
+    <div
+      id={rowId(p.field)}
+      className={cn(
+        "flex scroll-mt-4 flex-col gap-1 px-3 py-2 text-sm transition-shadow",
+        p.isSelected && "bg-muted",
+        p.draft && "bg-amber-500/5",
+        p.focused && "ring-2 ring-primary/60 ring-inset",
+      )}
+    >
       <div className="grid grid-cols-[auto_40%_minmax(0,1fr)_auto] items-center gap-3">
         <SourceDot status={p.saved == null ? "unsourced" : status} />
         <span className="truncate font-mono text-xs text-muted-foreground" title={p.field}>

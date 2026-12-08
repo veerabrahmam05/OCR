@@ -113,6 +113,7 @@ export function JobView({ params }: { params: Promise<{ id: string }> }) {
                       result={job.result}
                       corrections={job.corrections}
                       emptyFields={job.empty_fields}
+                      invoiceChecks={job.invoice_checks}
                       selected={selected}
                       onSelect={select}
                       onJobChange={replaceJob}

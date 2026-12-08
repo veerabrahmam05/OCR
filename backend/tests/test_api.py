@@ -525,3 +525,26 @@ def test_free_form_empty_entries_can_be_filled(api, invoice_pdf):
     assert job["empty_fields"] == [{"field": "po_number", "type": "string", "format": None}]
     job = correct(client, job_id, "po_number", "PO-77").json()
     assert job["result"]["data"]["fields"][0]["value"] == "PO-77" and job["empty_fields"] == []
+
+
+# --- invoice checks ------------------------------------------------------------------------
+
+
+def test_invoice_jobs_carry_checks_that_follow_corrections(api, invoice_pdf):
+    client, factory = api
+    job_id = done_invoice_job(client, factory, invoice_pdf)
+    checks = {c["code"]: c for c in client.get(f"/jobs/{job_id}").json()["invoice_checks"]}
+    required = checks["required"]
+    assert required["status"] == "failed"
+    assert [p["fields"] for p in required["problems"]] == [["invoice_date"], ["seller.name"]]
+
+    job = save(client, job_id, {"invoice_date": "2026-11-12", "seller.name": "Steel Co"}).json()
+    checks = {c["code"]: c for c in job["invoice_checks"]}
+    assert checks["required"]["status"] == "passed"
+
+
+def test_other_jobs_have_no_invoice_checks(api, invoice_pdf):
+    client, factory = api
+    factory.replies.append({"data": {"fields": []}, "sources": []})
+    job = wait(client, submit(client, invoice_pdf, instructions="the PO number").json()["id"])
+    assert job["invoice_checks"] is None

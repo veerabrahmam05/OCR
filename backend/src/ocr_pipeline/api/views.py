@@ -9,6 +9,7 @@ from pydantic import BaseModel, Field
 
 from ocr_pipeline.api.jobs import CorrectedResult, Job, JobStatus
 from ocr_pipeline.api.options import JobOptions
+from ocr_pipeline.invoices import InvoiceCheck, check_invoice
 from ocr_pipeline.models.document import ExtractedDocument
 from ocr_pipeline.models.extraction import Correction, ExtractionResult
 
@@ -51,6 +52,8 @@ class JobDetail(JobSummary):
     original_data: dict[str, Any] | None
     corrections: list[Correction]
     empty_fields: list[EmptyFieldView]
+    # Consistency checks on the corrected data; only for jobs using the built-in invoice schema.
+    invoice_checks: list[InvoiceCheck] | None = None
 
     @classmethod
     def of(
@@ -74,6 +77,9 @@ class JobDetail(JobSummary):
             original_data=result.original_data if result else None,
             corrections=result.corrections if result else [],
             empty_fields=[EmptyFieldView(**vars(e)) for e in result.empty_fields] if result else [],
+            invoice_checks=(
+                check_invoice(result.result.data) if result and job.options.schema_name == "invoice" else None
+            ),
         )
 
 

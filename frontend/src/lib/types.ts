@@ -132,6 +132,24 @@ export interface JobDetail extends JobSummary {
   corrections: Correction[]
   /** Schema fields still without a value, which the user may fill in. */
   empty_fields: EmptyField[]
+  /** Consistency checks on the corrected data; null unless the job used the invoice schema. */
+  invoice_checks: InvoiceCheck[] | null
+}
+
+export interface CheckProblem {
+  message: string
+  /** JSON paths of the fields involved, e.g. "line_items[0].amount". */
+  fields: string[]
+}
+
+export interface InvoiceCheck {
+  code: string
+  label: string
+  severity: "error" | "warning"
+  status: "passed" | "failed" | "skipped"
+  /** Why the check was skipped. */
+  note: string | null
+  problems: CheckProblem[]
 }
 
 export interface EmptyField {
