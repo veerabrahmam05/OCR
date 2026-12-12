@@ -870,7 +870,7 @@ def test_the_queue_filters_searches_and_sorts(api, invoice_pdf):
         assert r.status_code == 200
         return [i["job_id"] for i in r.json()["items"]]
 
-    assert client.get("/invoices").json()["counts"] == {"needs_review": 1, "approved": 1, "rejected": 1}
+    assert client.get("/invoices").json()["counts"] == {"needs_review": 1, "approved": 1, "rejected": 1, "exported": 0}
     assert queue(status="needs_review") == [a["id"]] and queue(status="approved") == [b["id"]]
     assert queue(q="acme") == [b["id"]] and queue(q="c-3") == [c["id"]] and queue(q="zzz") == []
     assert queue(sort="due") == [b["id"], a["id"], c["id"]]  # soonest first, none last
@@ -908,3 +908,121 @@ def test_decisions_survive_a_restart(base_settings, invoice_pdf, tmp_path):
         before = client.get(f"/jobs/{job['id']}").json()
     with TestClient(create_app(settings, Factory(), engine)) as client:
         assert client.get(f"/jobs/{job['id']}").json()["review"] == before["review"]
+
+
+# --- export ------------------------------------------------------------------------------------
+
+
+def read_zip(content: bytes) -> dict[str, list[dict[str, str]]]:
+    import csv
+    import io
+    import zipfile
+
+    with zipfile.ZipFile(io.BytesIO(content)) as archive:
+        return {
+            name: list(csv.DictReader(io.StringIO(archive.read(name).decode("utf-8-sig"), newline="")))
+            for name in archive.namelist()
+        }
+
+
+def approved_invoice(api, pdf, **fields) -> dict:
+    client, _ = api
+    job = invoice(api, pdf, **fields)
+    assert post(client, job["id"], "approve").status_code == 200
+    return job
+
+
+def test_exporting_approved_invoices_marks_them_exported_and_builds_the_files(api, invoice_pdf):
+    client, _ = api
+    a = approved_invoice(api, invoice_pdf, number="1", vendor="Steel Co", total=410.0)
+    approved_invoice(api, invoice_pdf, number="2", vendor="STEEL COMPANY LTD", total=99.5)
+    waiting = invoice(api, invoice_pdf, number="3")
+    assert client.get("/exports").json() == []
+
+    r = client.post("/exports")
+    assert r.status_code == 201 and r.json()["count"] == 2
+    export_id = r.json()["id"]
+    assert client.get("/invoices").json()["counts"] == {"needs_review": 1, "approved": 0, "rejected": 0, "exported": 2}
+    done = client.get(f"/jobs/{a['id']}").json()
+    assert done["review"]["status"] == "exported" and kinds(done) == ["extracted", "approved", "exported"]
+    assert done["review"]["events"][-1]["detail"] == {"export": export_id}
+    assert client.get(f"/jobs/{waiting['id']}").json()["review"]["status"] == "needs_review"
+    assert client.post("/exports").status_code == 409  # nothing approved is left
+
+    r = client.get(f"/exports/{export_id}/download")
+    assert r.headers["content-type"] == "application/zip"
+    assert f"invoices-export-{export_id}-" in r.headers["content-disposition"] and ".zip" in r.headers["content-disposition"]
+    files = read_zip(r.content)
+    assert [row["invoice_number"] for row in files["invoices.csv"]] == ["1", "2"]  # approval order
+    assert {row["vendor_name"] for row in files["invoices.csv"]} == {"Steel Co"}  # one vendor, written once
+    assert files["invoices.csv"][1]["seller_name"] == "STEEL COMPANY LTD" and files["invoices.csv"][1]["total"] == "99.50"
+    assert files["lines.csv"] == []  # these invoices have no line items
+
+    j = client.get(f"/exports/{export_id}/download", params={"format": "json"})
+    assert j.headers["content-type"] == "application/json" and ".json" in j.headers["content-disposition"]
+    doc = j.json()
+    assert doc["export_id"] == export_id and [i["data"]["invoice_number"] for i in doc["invoices"]] == ["1", "2"]
+    assert client.get(f"/exports/{export_id}/download", params={"format": "xml"}).status_code == 422
+    assert client.get("/exports/999/download").status_code == 404
+    # Downloading again gives the very same file.
+    assert client.get(f"/exports/{export_id}/download").content == r.content
+
+
+def test_corrections_are_in_the_export_and_exported_invoices_stay_locked(api, invoice_pdf):
+    client, _ = api
+    job = invoice(api, invoice_pdf, number="OCR-0", total=410.0)
+    save(client, job["id"], {"invoice_number": "INV-9", "total": 415.5})
+    post(client, job["id"], "approve")
+    export_id = client.post("/exports").json()["id"]
+    (row,) = read_zip(client.get(f"/exports/{export_id}/download").content)["invoices.csv"]
+    assert row["invoice_number"] == "INV-9" and row["total"] == "415.50"  # the corrected values, not the OCR's
+
+    assert save(client, job["id"], {"invoice_number": "X"}).status_code == 409
+    assert post(client, job["id"], "reopen").status_code == 409  # what went out cannot be quietly changed
+    assert post(client, job["id"], "reject", reason="x").status_code == 409
+
+
+def test_chosen_invoices_can_be_exported_and_exported_again(api, invoice_pdf):
+    client, _ = api
+    a = approved_invoice(api, invoice_pdf, number="1")
+    b = approved_invoice(api, invoice_pdf, number="2")
+    first = client.post("/exports", json={"job_ids": [a["id"]]})
+    assert first.json()["count"] == 1
+    assert client.get(f"/jobs/{b['id']}").json()["review"]["status"] == "approved"  # b was not chosen
+
+    again = client.post("/exports", json={"job_ids": [a["id"], b["id"]]})  # a new file with a already exported
+    assert again.status_code == 201 and again.json()["count"] == 2
+    assert [e["id"] for e in client.get("/exports").json()] == [again.json()["id"], first.json()["id"]]  # newest first
+    assert client.get(f"/jobs/{a['id']}").json()["review"]["status"] == "exported"
+    assert kinds(client.get(f"/jobs/{a['id']}").json()).count("exported") == 2
+
+
+def test_only_approved_invoices_can_be_exported(api, invoice_pdf):
+    client, _ = api
+    waiting = invoice(api, invoice_pdf, number="1")
+    r = client.post("/exports", json={"job_ids": [waiting["id"]]})
+    assert r.status_code == 422 and "not approved" in r.json()["detail"]
+    assert client.post("/exports", json={"job_ids": ["0" * 32]}).status_code == 404
+    assert client.post("/exports", json={"job_ids": []}).status_code == 422
+    assert client.get("/exports").json() == []  # nothing was recorded
+    assert client.get(f"/jobs/{waiting['id']}").json()["review"]["status"] == "needs_review"
+
+
+def test_a_deleted_invoice_drops_out_of_an_export_and_exports_survive_a_restart(base_settings, invoice_pdf, tmp_path):
+    settings, engine = base_settings
+    settings = with_data_dir(settings, tmp_path)
+    factory = Factory()
+    with TestClient(create_app(settings, factory, engine)) as client:
+        api = (client, factory)
+        a = approved_invoice(api, invoice_pdf, number="1")
+        b = approved_invoice(api, invoice_pdf, number="2")
+        export_id = client.post("/exports").json()["id"]
+        assert client.delete(f"/jobs/{b['id']}").status_code == 204
+        files = read_zip(client.get(f"/exports/{export_id}/download").content)
+        assert [r["invoice_number"] for r in files["invoices.csv"]] == ["1"]
+        assert client.get("/exports").json()[0]["count"] == 1
+
+    with TestClient(create_app(settings, Factory(), engine)) as client:
+        assert client.get("/exports").json()[0]["id"] == export_id
+        assert client.get(f"/jobs/{a['id']}").json()["review"]["status"] == "exported"
+        assert read_zip(client.get(f"/exports/{export_id}/download").content)["invoices.csv"][0]["invoice_number"] == "1"

@@ -33,12 +33,14 @@ from ocr_pipeline.api.store import (
 from ocr_pipeline.config import LLMSettings, Settings
 from ocr_pipeline.extract import OcrEngine, create_engine
 from ocr_pipeline.invoices.checks import check_invoice
+from ocr_pipeline.invoices.export import InvoiceExport
 from ocr_pipeline.invoices.registry import (
     APPROVED,
     NEEDS_REVIEW,
     REJECTED,
     Duplicate,
     Event,
+    Export,
     InvoiceRegistry,
     Review,
     VendorLink,
@@ -359,6 +361,33 @@ class JobManager:
         with self._correct_lock:
             self._require_review(job, APPROVED, REJECTED)
             self.invoices.set_status(job.id, NEEDS_REVIEW, "reopened")
+
+    def create_export(self, job_ids: list[str] | None = None) -> Export:
+        """Export the given invoices, or every approved one. They become locked as "exported"."""
+        with self._correct_lock:
+            ids = job_ids if job_ids is not None else self.invoices.approved_ids()
+            if not ids:
+                raise RuntimeError("there are no approved invoices to export")
+            return self.invoices.create_export(ids)
+
+    def export_records(self, export: Export) -> list[InvoiceExport]:
+        """What goes into the files of an export. Invoices deleted since are left out."""
+        records = []
+        for job_id in export.job_ids:
+            job = self._jobs.get(job_id)
+            current = self.result(job) if job else None
+            review = self.invoices.review(job_id)
+            if job is None or current is None or review is None:
+                continue
+            vendor = (self.invoices.link(job_id) or VendorLink(None, False, None)).vendor
+            records.append(
+                InvoiceExport(
+                    job_id, job.filename, current.result.data,
+                    vendor.id if vendor else None, vendor.name if vendor else None, vendor.tax_id if vendor else None,
+                    review.decided_at, review.note,
+                )
+            )  # fmt: skip
+        return records
 
     def invoice_links(self, job: Job) -> tuple[VendorLink, list[Duplicate]] | None:
         """Vendor and look-alike invoices; None unless this is an indexed invoice job."""

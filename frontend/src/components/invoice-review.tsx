@@ -16,6 +16,7 @@ export const REVIEW_STATUS: Record<ReviewStatus, { label: string; className: str
   needs_review: { label: "needs review", className: "border-amber-500 text-amber-600" },
   approved: { label: "approved", className: "border-emerald-600 text-emerald-600" },
   rejected: { label: "rejected", className: "border-destructive text-destructive" },
+  exported: { label: "exported", className: "border-sky-600 text-sky-600" },
 }
 
 interface Props {
@@ -75,7 +76,7 @@ export function InvoiceReview({ jobId, review, hasUnsaved, onJobChange }: Props)
                 {review.blockers.length > 0 ? "Approve anyway…" : "Approve"}
               </Button>
             </>
-          ) : (
+          ) : review.status !== "exported" && (
             <Button variant="outline" size="xs" disabled={busy} onClick={() => run(() => api.reopen(jobId))}>
               Reopen
             </Button>
@@ -89,7 +90,10 @@ export function InvoiceReview({ jobId, review, hasUnsaved, onJobChange }: Props)
 
       {!waiting && (
         <p className="flex items-center gap-1.5 text-xs text-muted-foreground">
-          <LockIcon className="size-3" /> Locked: reopen the invoice to change its values, vendor or duplicates.
+          <LockIcon className="size-3" />{" "}
+          {review.status === "exported"
+            ? "Locked: this invoice was exported and can no longer be changed."
+            : "Locked: reopen the invoice to change its values, vendor or duplicates."}
         </p>
       )}
       {review.note && (
@@ -183,6 +187,8 @@ export function describe(e: InvoiceEvent): string {
     }
     case "rejected":
       return `Rejected: ${note}`
+    case "exported":
+      return `Exported (export #${String(d.export ?? "?")})`
     case "reopened":
       return "Reopened"
     default:

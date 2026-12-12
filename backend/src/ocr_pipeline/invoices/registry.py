@@ -80,6 +80,16 @@ CREATE TABLE IF NOT EXISTS invoice_events (
     created_at  TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS invoice_events_job ON invoice_events(job_id);
+CREATE TABLE IF NOT EXISTS invoice_exports (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS invoice_export_items (
+    export_id INTEGER NOT NULL REFERENCES invoice_exports(id) ON DELETE CASCADE,
+    job_id    TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+    position  INTEGER NOT NULL,
+    PRIMARY KEY (export_id, job_id)
+);
 """
 
 # Added after the first release of invoice_index: older databases get them on startup.
@@ -90,6 +100,7 @@ _ADDED_COLUMNS = {"due_date": "TEXT", "check_errors": "INTEGER", "check_warnings
 NEEDS_REVIEW = "needs_review"
 APPROVED = "approved"
 REJECTED = "rejected"
+EXPORTED = "exported"  # approved, then included in an export: still locked, and cannot be reopened
 SORTS = {
     "recent": "j.created_at DESC",
     "due": "(i.due_date IS NULL), i.due_date ASC, j.created_at DESC",
@@ -139,6 +150,15 @@ class Event:
     kind: str
     detail: dict[str, Any]
     created_at: datetime
+
+
+@dataclass(frozen=True)
+class Export:
+    """A batch of invoices that went into a file, kept so the file can be downloaded again."""
+
+    id: int
+    created_at: datetime
+    job_ids: list[str]
 
 
 @dataclass(frozen=True)
@@ -507,13 +527,74 @@ class InvoiceRegistry:
             for r in rows
         ]  # fmt: skip
 
+    # --- exports ---------------------------------------------------------------------
+
+    def approved_ids(self) -> list[str]:
+        """Invoices approved and not exported yet, the earliest approval first."""
+        with self.store.transaction() as db:
+            rows = db.execute(
+                "SELECT job_id FROM invoice_review WHERE status = ? ORDER BY decided_at, job_id", (APPROVED,)
+            ).fetchall()
+        return [r["job_id"] for r in rows]
+
+    def create_export(self, job_ids: list[str]) -> Export:
+        """Record an export of these invoices and mark the approved ones as exported.
+
+        Invoices that were exported before may be included again (a new file of the same
+        data). Raises LookupError for an unknown invoice, ValueError for one that is not
+        approved.
+        """
+        ids = list(dict.fromkeys(job_ids))
+        if not ids:
+            raise ValueError("no invoices to export")
+        marks = ",".join("?" * len(ids))
+        with self.store.transaction() as db:
+            known = {r["job_id"] for r in db.execute(f"SELECT job_id FROM invoice_index WHERE job_id IN ({marks})", ids)}
+            if missing := [j for j in ids if j not in known]:
+                raise LookupError(f"not an invoice: {', '.join(missing)}")
+            status = {
+                r["job_id"]: r["status"]
+                for r in db.execute(f"SELECT job_id, status FROM invoice_review WHERE job_id IN ({marks})", ids)
+            }
+            if unready := [j for j in ids if status.get(j) not in (APPROVED, EXPORTED)]:
+                raise ValueError(f"only approved invoices can be exported; not approved: {', '.join(unready)}")
+            created = _now()
+            export_id = db.execute("INSERT INTO invoice_exports (created_at) VALUES (?)", (created,)).lastrowid
+            assert export_id is not None
+            for position, job_id in enumerate(ids):
+                db.execute(
+                    "INSERT INTO invoice_export_items (export_id, job_id, position) VALUES (?, ?, ?)",
+                    (export_id, job_id, position),
+                )
+                db.execute("UPDATE invoice_review SET status = ? WHERE job_id = ?", (EXPORTED, job_id))
+                self._log(db, job_id, "exported", {"export": export_id})
+        return Export(export_id, datetime.fromisoformat(created), ids)
+
+    def exports(self) -> list[Export]:
+        """All exports, newest first."""
+        with self.store.transaction() as db:
+            rows = db.execute("SELECT id, created_at FROM invoice_exports ORDER BY id DESC").fetchall()
+            return [self._export(db, r) for r in rows]
+
+    def export(self, export_id: int) -> Export | None:
+        with self.store.transaction() as db:
+            row = db.execute("SELECT id, created_at FROM invoice_exports WHERE id = ?", (export_id,)).fetchone()
+            return self._export(db, row) if row else None
+
+    @staticmethod
+    def _export(db: sqlite3.Connection, row: sqlite3.Row) -> Export:
+        items = db.execute(
+            "SELECT job_id FROM invoice_export_items WHERE export_id = ? ORDER BY position", (row["id"],)
+        ).fetchall()
+        return Export(row["id"], datetime.fromisoformat(row["created_at"]), [i["job_id"] for i in items])
+
     def status_counts(self) -> dict[str, int]:
         with self.store.transaction() as db:
             rows = db.execute(
                 f"""SELECT {_STATUS} AS status, COUNT(*) AS n FROM invoice_index i
                     LEFT JOIN invoice_review r ON r.job_id = i.job_id GROUP BY {_STATUS}"""
             ).fetchall()
-        counts = {NEEDS_REVIEW: 0, APPROVED: 0, REJECTED: 0}
+        counts = {NEEDS_REVIEW: 0, APPROVED: 0, REJECTED: 0, EXPORTED: 0}
         counts.update({r["status"]: r["n"] for r in rows})
         return counts
 

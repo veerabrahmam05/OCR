@@ -1,5 +1,6 @@
 import type {
   CorrectionValue,
+  ExportSummary,
   InvoiceList,
   InvoiceSort,
   JobDetail,
@@ -111,6 +112,10 @@ export const api = {
   approve: (id: string, overrideNote?: string) => post<JobDetail>(`/jobs/${id}/approve`, overrideNote ? { override_note: overrideNote } : {}),
   reject: (id: string, reason: string) => post<JobDetail>(`/jobs/${id}/reject`, { reason }),
   reopen: (id: string) => post<JobDetail>(`/jobs/${id}/reopen`, {}),
+  /** Export the approved invoices (all not yet exported, or `jobIds`). They become "exported" and stay locked. */
+  createExport: (jobIds?: string[]) => post<ExportSummary>("/exports", jobIds ? { job_ids: jobIds } : {}),
+  exports: () => request<ExportSummary[]>("/exports"),
+  exportUrl: (id: number, format: "csv" | "json") => `${API_URL}/exports/${id}/download?format=${format}`,
   invoices: (params: { status?: ReviewStatus; q?: string; sort?: InvoiceSort }) => {
     const query = new URLSearchParams()
     if (params.status) query.set("status", params.status)

@@ -31,6 +31,8 @@ from ocr_pipeline.api.options import JobOptions
 from ocr_pipeline.api.views import (
     ApprovalRequest,
     CorrectionBatch,
+    ExportRequest,
+    ExportView,
     InvoiceList,
     InvoiceRowView,
     JobDetail,
@@ -53,6 +55,7 @@ from ocr_pipeline.config import (
     load_settings,
 )
 from ocr_pipeline.extract import OcrEngine
+from ocr_pipeline.invoices.export import to_json, to_zip
 from ocr_pipeline.llm import create_provider
 from ocr_pipeline.schemas import BUILTIN_SCHEMAS
 
@@ -268,7 +271,7 @@ def create_app(
 
     @app.get("/invoices", response_model=InvoiceList)
     def list_invoices(
-        status_: Literal["needs_review", "approved", "rejected"] | None = Query(None, alias="status"),
+        status_: Literal["needs_review", "approved", "rejected", "exported"] | None = Query(None, alias="status"),
         q: str | None = Query(None, max_length=200, description="file name, vendor or invoice number"),
         sort: Literal["recent", "due", "date", "total", "vendor"] = "recent",
     ) -> InvoiceList:
@@ -276,6 +279,48 @@ def create_app(
         rows = manager.invoices.list_invoices(status_, q, sort)
         return InvoiceList(
             items=[InvoiceRowView(**vars(r)) for r in rows], counts=manager.invoices.status_counts()
+        )
+
+    @app.post("/exports", response_model=ExportView, status_code=status.HTTP_201_CREATED)
+    def create_export(body: ExportRequest | None = None) -> ExportView:
+        """Export approved invoices (all of them, or ``job_ids``). They become "exported" and stay locked."""
+        try:
+            export = manager.create_export(body.job_ids if body else None)
+        except LookupError as e:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, str(e)) from e
+        except ValueError as e:
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(e)) from e
+        except RuntimeError as e:
+            raise HTTPException(status.HTTP_409_CONFLICT, str(e)) from e
+        return ExportView(id=export.id, created_at=export.created_at, count=len(export.job_ids))
+
+    @app.get("/exports", response_model=list[ExportView])
+    def list_exports() -> list[ExportView]:
+        return [ExportView(id=e.id, created_at=e.created_at, count=len(e.job_ids)) for e in manager.invoices.exports()]
+
+    @app.get(
+        "/exports/{export_id}/download",
+        response_class=Response,
+        responses={200: {"content": {"application/zip": {}, "application/json": {}}}},
+    )
+    def download_export(export_id: int, file_format: Literal["csv", "json"] = Query("csv", alias="format")) -> Response:
+        """The export as a ZIP of ``invoices.csv`` and ``lines.csv``, or as one JSON file.
+
+        Built from the locked data, so downloading again gives the same file.
+        """
+        export = manager.invoices.export(export_id)
+        if export is None:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, "export not found")
+        records = manager.export_records(export)
+        name = f"invoices-export-{export.id}-{export.created_at:%Y%m%d}"
+        if file_format == "json":
+            content, media, extension = to_json(records, export.id, export.created_at), "application/json", "json"
+        else:
+            content, media, extension = to_zip(records), "application/zip", "zip"
+        return Response(
+            content=content,
+            media_type=media,
+            headers={"Content-Disposition": f'attachment; filename="{name}.{extension}"'},
         )
 
     @app.get("/vendors", response_model=list[VendorSummaryView])

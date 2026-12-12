@@ -141,7 +141,13 @@ export interface JobDetail extends JobSummary {
   review: Review | null
 }
 
-export type ReviewStatus = "needs_review" | "approved" | "rejected"
+export type ReviewStatus = "needs_review" | "approved" | "rejected" | "exported"
+
+export interface ExportSummary {
+  id: number
+  created_at: string
+  count: number
+}
 
 export interface Blocker {
   kind: "check" | "duplicate"

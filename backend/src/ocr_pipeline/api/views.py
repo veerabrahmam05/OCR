@@ -120,7 +120,7 @@ class EventView(BaseModel):
 
 
 class ReviewView(BaseModel):
-    status: str  # needs_review | approved | rejected
+    status: str  # needs_review | approved | rejected | exported
     note: str | None  # the reason for a rejection, or why approval went ahead despite blockers
     decided_at: datetime | None
     blockers: list[BlockerView]  # only while it waits for review
@@ -144,6 +144,17 @@ class ApprovalRequest(BaseModel):
 
 class RejectionRequest(BaseModel):
     reason: str = Field(min_length=1, max_length=2000)
+
+
+class ExportRequest(BaseModel):
+    # Which invoices to export; leave it out for every approved invoice that was not exported yet.
+    job_ids: list[str] | None = Field(None, min_length=1, max_length=2000)
+
+
+class ExportView(BaseModel):
+    id: int
+    created_at: datetime
+    count: int
 
 
 class InvoiceRowView(BaseModel):

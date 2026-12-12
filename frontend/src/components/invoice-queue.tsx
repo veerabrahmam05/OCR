@@ -1,10 +1,12 @@
 "use client"
 
 import Link from "next/link"
+import { DownloadIcon, Loader2Icon } from "lucide-react"
 import { useEffect, useState } from "react"
 
 import { REVIEW_STATUS } from "@/components/invoice-review"
 import { Badge } from "@/components/ui/badge"
+import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
 import { Input } from "@/components/ui/input"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
@@ -20,6 +22,7 @@ type Tab = ReviewStatus | "all"
 const TABS: { value: Tab; label: string }[] = [
   { value: "needs_review", label: "Needs review" },
   { value: "approved", label: "Approved" },
+  { value: "exported", label: "Exported" },
   { value: "rejected", label: "Rejected" },
   { value: "all", label: "All" },
 ]
@@ -53,8 +56,25 @@ export function InvoiceQueue() {
   )
   // Read the clock only once data has loaded: during the prerender there is none, and the current
   // time must not be baked into it.
+  const { data: exports, refresh: refreshExports } = usePolling(() => api.exports(), 10000)
+  const [exporting, setExporting] = useState(false)
+  const [exportError, setExportError] = useState<string | null>(null)
+
+  async function exportApproved() {
+    setExporting(true)
+    setExportError(null)
+    try {
+      const made = await api.createExport()
+      window.location.href = api.exportUrl(made.id, "csv") // starts the download
+      refreshExports()
+    } catch (e) {
+      setExportError(e instanceof Error ? e.message : "Export failed")
+    } finally {
+      setExporting(false)
+    }
+  }
   const today = data ? new Date().toISOString().slice(0, 10) : ""
-  const total = data ? data.counts.needs_review + data.counts.approved + data.counts.rejected : 0
+  const total = data ? data.counts.needs_review + data.counts.approved + data.counts.rejected + data.counts.exported : 0
 
   return (
     <Card>
@@ -101,6 +121,18 @@ export function InvoiceQueue() {
           </Select>
         </div>
 
+        {tab === "approved" && data && (
+          <div className="flex items-center gap-3">
+            <Button size="sm" disabled={exporting || data.counts.approved === 0} onClick={exportApproved}>
+              {exporting ? <Loader2Icon className="animate-spin" /> : <DownloadIcon />}
+              Export {data.counts.approved} approved (CSV)
+            </Button>
+            <span className="text-xs text-muted-foreground">
+              Downloads invoices.csv and lines.csv, then marks these invoices exported and locked.
+            </span>
+          </div>
+        )}
+        {exportError && <p className="text-sm text-destructive">{exportError}</p>}
         {error && <p className="text-sm text-destructive">{error.message}</p>}
         {!error && data?.items.length === 0 && (
           <p className="text-sm text-muted-foreground">
@@ -172,6 +204,20 @@ export function InvoiceQueue() {
               ))}
             </TableBody>
           </Table>
+        )}
+        {tab === "exported" && exports && exports.length > 0 && (
+          <div className="flex flex-col gap-1 border-t pt-3">
+            <p className="text-xs font-medium text-muted-foreground">Past exports</p>
+            {exports.map((x) => (
+              <div key={x.id} className="flex items-center gap-3 text-sm">
+                <span>
+                  #{x.id} · {new Date(x.created_at).toLocaleString()} · {x.count} invoice{x.count === 1 ? "" : "s"}
+                </span>
+                <a className="text-xs underline" href={api.exportUrl(x.id, "csv")}>CSV (zip)</a>
+                <a className="text-xs underline" href={api.exportUrl(x.id, "json")}>JSON</a>
+              </div>
+            ))}
+          </div>
         )}
       </CardContent>
     </Card>
