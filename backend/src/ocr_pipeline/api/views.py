@@ -3,13 +3,18 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
 from ocr_pipeline.api.jobs import CorrectedResult, Job, JobStatus
 from ocr_pipeline.api.options import JobOptions
 from ocr_pipeline.invoices import InvoiceCheck, check_invoice
+from ocr_pipeline.invoices.registry import (
+    Duplicate,
+    Vendor,
+    VendorLink,
+)
 from ocr_pipeline.models.document import ExtractedDocument
 from ocr_pipeline.models.extraction import Correction, ExtractionResult
 
@@ -44,6 +49,62 @@ class EmptyFieldView(BaseModel):
     format: str | None = None  # e.g. "date"
 
 
+class VendorRef(BaseModel):
+    id: int
+    name: str
+    tax_id: str | None
+
+    @classmethod
+    def of(cls, vendor: Vendor | None) -> VendorRef | None:
+        return cls(id=vendor.id, name=vendor.name, tax_id=vendor.tax_id) if vendor else None
+
+
+class VendorLinkView(BaseModel):
+    """Who the invoice is from. Unconfirmed matches are the app's guess, for a reviewer to check."""
+
+    vendor: VendorRef | None
+    confirmed: bool  # a reviewer chose or confirmed it
+    suggestion: VendorRef | None  # a similar vendor that was not matched automatically
+
+
+class DuplicateView(BaseModel):
+    """An invoice that looks like this one."""
+
+    job_id: str
+    filename: str
+    level: Literal["exact", "likely", "possible"]
+    reason: str
+    dismissed: bool  # a reviewer said these are not duplicates
+    invoice_number: str | None
+    invoice_date: str | None
+    total: float | None
+    currency: str | None
+
+
+class VendorSummaryView(VendorRef):
+    invoice_count: int
+
+
+class VendorInvoiceView(BaseModel):
+    job_id: str
+    filename: str
+    invoice_number: str | None
+    invoice_date: str | None
+    total: float | None
+    currency: str | None
+
+
+class VendorDetailView(VendorRef):
+    invoices: list[VendorInvoiceView]
+
+
+class VendorChoice(BaseModel):
+    """The reviewer's vendor for an invoice: an existing one, or a new one by name."""
+
+    vendor_id: int | None = None
+    name: str | None = Field(None, max_length=300)
+
+
 class JobDetail(JobSummary):
     options: JobOptions
     document: ExtractedDocument | None
@@ -54,6 +115,9 @@ class JobDetail(JobSummary):
     empty_fields: list[EmptyFieldView]
     # Consistency checks on the corrected data; only for jobs using the built-in invoice schema.
     invoice_checks: list[InvoiceCheck] | None = None
+    # Vendor and look-alike invoices; also only for invoice jobs that have data.
+    vendor: VendorLinkView | None = None
+    duplicates: list[DuplicateView] | None = None
 
     @classmethod
     def of(
@@ -62,6 +126,7 @@ class JobDetail(JobSummary):
         document: ExtractedDocument | None,
         result: CorrectedResult | None,
         include_words: bool = False,
+        links: tuple[VendorLink, list[Duplicate]] | None = None,
     ) -> JobDetail:
         if document is not None and not include_words:
             # Word lists are large and only needed for custom highlighting;
@@ -80,6 +145,16 @@ class JobDetail(JobSummary):
             invoice_checks=(
                 check_invoice(result.result.data) if result and job.options.schema_name == "invoice" else None
             ),
+            vendor=(
+                VendorLinkView(
+                    vendor=VendorRef.of(links[0].vendor),
+                    confirmed=links[0].confirmed,
+                    suggestion=VendorRef.of(links[0].suggestion),
+                )
+                if links
+                else None
+            ),
+            duplicates=[DuplicateView(**vars(d)) for d in links[1]] if links else None,
         )
 
 

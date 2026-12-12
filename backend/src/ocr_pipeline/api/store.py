@@ -22,7 +22,8 @@ import shutil
 import sqlite3
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -111,6 +112,23 @@ class JobStore:
     def close(self) -> None:
         with self._lock:
             self._db.close()
+
+    def add_tables(self, script: str) -> None:
+        """Create more tables in the same database (``CREATE TABLE IF NOT EXISTS`` statements)."""
+        with self._lock:
+            self._db.executescript(script)
+
+    @contextmanager
+    def transaction(self) -> Iterator[sqlite3.Connection]:
+        """Run several statements as one: all are kept, or none if the block raises."""
+        with self._lock:
+            self._db.execute("BEGIN IMMEDIATE")
+            try:
+                yield self._db
+            except BaseException:
+                self._db.execute("ROLLBACK")
+                raise
+            self._db.execute("COMMIT")
 
     # --- job rows --------------------------------------------------------------------
 

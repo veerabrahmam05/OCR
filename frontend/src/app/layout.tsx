@@ -24,6 +24,9 @@ export default function RootLayout({ children }: LayoutProps<"/">) {
               <Link href="/" className="font-semibold tracking-tight">
                 OCR Extract
               </Link>
+              <Link href="/vendors" className="ml-6 text-sm text-muted-foreground hover:text-foreground">
+                Vendors
+              </Link>
             </div>
           </header>
           <main className="mx-auto w-full max-w-7xl flex-1 px-4 py-6">{children}</main>

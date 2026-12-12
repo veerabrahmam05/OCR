@@ -134,6 +134,55 @@ export interface JobDetail extends JobSummary {
   empty_fields: EmptyField[]
   /** Consistency checks on the corrected data; null unless the job used the invoice schema. */
   invoice_checks: InvoiceCheck[] | null
+  /** Who the invoice is from, and invoices that look like it; null unless an invoice job with data. */
+  vendor: VendorLink | null
+  duplicates: Duplicate[] | null
+}
+
+export interface VendorRef {
+  id: number
+  name: string
+  tax_id: string | null
+}
+
+export interface VendorLink {
+  vendor: VendorRef | null
+  /** True once a reviewer chose or confirmed the vendor; until then it is the app's guess. */
+  confirmed: boolean
+  /** A similar vendor that was not matched automatically. */
+  suggestion: VendorRef | null
+}
+
+export type DuplicateLevel = "exact" | "likely" | "possible"
+
+export interface Duplicate {
+  job_id: string
+  filename: string
+  level: DuplicateLevel
+  reason: string
+  /** A reviewer said these are not duplicates. */
+  dismissed: boolean
+  invoice_number: string | null
+  invoice_date: string | null
+  total: number | null
+  currency: string | null
+}
+
+export interface VendorSummary extends VendorRef {
+  invoice_count: number
+}
+
+export interface VendorInvoice {
+  job_id: string
+  filename: string
+  invoice_number: string | null
+  invoice_date: string | null
+  total: number | null
+  currency: string | null
+}
+
+export interface VendorDetail extends VendorRef {
+  invoices: VendorInvoice[]
 }
 
 export interface CheckProblem {

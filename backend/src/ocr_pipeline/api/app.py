@@ -29,6 +29,10 @@ from ocr_pipeline.api.views import (
     ProviderInfo,
     SchemaInfo,
     SettingsView,
+    VendorChoice,
+    VendorDetailView,
+    VendorInvoiceView,
+    VendorSummaryView,
 )
 from ocr_pipeline.config import (
     AnthropicSettings,
@@ -137,7 +141,7 @@ def create_app(
         return [JobSummary.of(j) for j in manager.list()]
 
     def detail(job, include_words: bool = False) -> JobDetail:
-        return JobDetail.of(job, manager.document(job), manager.result(job), include_words)
+        return JobDetail.of(job, manager.document(job), manager.result(job), include_words, manager.invoice_links(job))
 
     @app.get("/jobs/{job_id}", response_model=JobDetail)
     def job_detail(job_id: str, include_words: bool = False) -> JobDetail:
@@ -172,6 +176,51 @@ def create_app(
         if not reverted:
             raise HTTPException(status.HTTP_404_NOT_FOUND, f"{field!r} has no correction")
         return detail(job)
+
+    def invoice_job(job_id: str):
+        job = get_job(job_id)
+        if manager.invoice_links(job) is None:
+            raise HTTPException(status.HTTP_409_CONFLICT, "not an invoice job with extracted data")
+        return job
+
+    @app.put("/jobs/{job_id}/vendor", response_model=JobDetail)
+    def choose_vendor(job_id: str, body: VendorChoice) -> JobDetail:
+        """Confirm or change the invoice's vendor: give an existing ``vendor_id`` or a new ``name``."""
+        job = invoice_job(job_id)
+        try:
+            manager.invoices.set_vendor(job.id, body.vendor_id, body.name)
+        except ValueError as e:
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(e)) from e
+        except LookupError as e:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, str(e)) from e
+        return detail(job)
+
+    @app.put("/jobs/{job_id}/duplicates/{other_id}/dismissal", response_model=JobDetail)
+    def dismiss_duplicate(job_id: str, other_id: str) -> JobDetail:
+        """Say that another invoice looked at is not a duplicate of this one."""
+        job = invoice_job(job_id)
+        get_job(other_id)
+        manager.invoices.dismiss(job.id, other_id)
+        return detail(job)
+
+    @app.delete("/jobs/{job_id}/duplicates/{other_id}/dismissal", response_model=JobDetail)
+    def restore_duplicate(job_id: str, other_id: str) -> JobDetail:
+        """Undo a dismissal: the other invoice is shown as a possible duplicate again."""
+        job = invoice_job(job_id)
+        manager.invoices.restore(job.id, other_id)
+        return detail(job)
+
+    @app.get("/vendors", response_model=list[VendorSummaryView])
+    def list_vendors() -> list[VendorSummaryView]:
+        return [VendorSummaryView(**vars(s.vendor), invoice_count=s.invoice_count) for s in manager.invoices.vendors()]
+
+    @app.get("/vendors/{vendor_id}", response_model=VendorDetailView)
+    def vendor_detail(vendor_id: int) -> VendorDetailView:
+        found = manager.invoices.vendor_invoices(vendor_id)
+        if found is None:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, "vendor not found")
+        vendor, invoices = found
+        return VendorDetailView(**vars(vendor), invoices=[VendorInvoiceView(**vars(i)) for i in invoices])
 
     @app.delete("/jobs/{job_id}", status_code=status.HTTP_204_NO_CONTENT)
     def delete_job(job_id: str) -> Response:

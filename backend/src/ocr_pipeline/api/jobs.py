@@ -32,6 +32,7 @@ from ocr_pipeline.api.store import (
 )
 from ocr_pipeline.config import LLMSettings, Settings
 from ocr_pipeline.extract import OcrEngine, create_engine
+from ocr_pipeline.invoices.registry import Duplicate, InvoiceRegistry, VendorLink
 from ocr_pipeline.linking import link_sources
 from ocr_pipeline.linking.paths import assign, empty_fields, resolve
 from ocr_pipeline.llm import LLMProvider, create_provider, extract
@@ -135,6 +136,7 @@ class JobManager:
         self.provider_factory = provider_factory
         self._engine = engine
         self.store = JobStore(settings.storage.root)
+        self.invoices = InvoiceRegistry(self.store)
         self._jobs: dict[str, Job] = {}
         self._lock = threading.Lock()  # job dict and cache
         self._correct_lock = threading.Lock()  # one correction at a time
@@ -179,6 +181,7 @@ class JobManager:
             for kind in (DOCUMENT_JSON, RESULT_JSON):
                 self._cache.pop((job_id, kind), None)
         self.store.delete_job(job_id)
+        self.invoices.forget(job_id)
         return True
 
     def shutdown(self) -> None:
@@ -201,6 +204,8 @@ class JobManager:
                 updated_at=row.updated_at,
             )
             self._jobs[job.id] = job
+            if job.status == JobStatus.DONE and not self.invoices.indexed(job.id):
+                self._index_invoice(job)  # finished before invoices were indexed
             if job.status.finished:
                 continue
             if self.store.path(job.id, ORIGINAL_PDF).is_file():
@@ -249,6 +254,30 @@ class JobManager:
     def processed_pdf_path(self, job: Job) -> Path | None:
         path = self.store.path(job.id, PROCESSED_PDF)
         return path if path.is_file() else None
+
+    # --- invoices --------------------------------------------------------------------
+
+    @staticmethod
+    def is_invoice(job: Job) -> bool:
+        return job.options.schema_name == "invoice"
+
+    def _index_invoice(self, job: Job) -> None:
+        """Record the invoice's current data for vendor matching and duplicate detection."""
+        if not self.is_invoice(job) or job.status != JobStatus.DONE:
+            return
+        try:
+            current = self.result(job)
+            if current is not None:
+                self.invoices.reindex(job.id, current.result.data)
+        except Exception:  # a failure here must never fail the extraction or a correction
+            log.exception("could not index invoice %s", job.id)
+
+    def invoice_links(self, job: Job) -> tuple[VendorLink, list[Duplicate]] | None:
+        """Vendor and look-alike invoices; None unless this is an indexed invoice job."""
+        if not self.is_invoice(job):
+            return None
+        link = self.invoices.link(job.id)
+        return (link, self.invoices.duplicates(job.id)) if link is not None else None
 
     # --- corrections -----------------------------------------------------------------
 
@@ -325,6 +354,7 @@ class JobManager:
                 same = value == original and type(value) is type(original)
                 action = "revert" if same else "set"  # back to the extracted value: no correction left
                 self.store.add_correction(job.id, field, action, old, value, now)
+            self._index_invoice(job)
 
     def revert(self, job: Job, field: str) -> bool:
         with self._correct_lock:
@@ -333,6 +363,7 @@ class JobManager:
             if correction is None:
                 return False
             self.store.add_correction(job.id, field, "revert", correction.value, correction.original_value, _now())
+            self._index_invoice(job)
             return True
 
     def _current(self, job: Job) -> CorrectedResult:
@@ -391,6 +422,7 @@ class JobManager:
                 self.store.write_model(job.id, RESULT_JSON, result)
                 self._remember((job.id, RESULT_JSON), result)
             self._update(job, status=JobStatus.DONE)
+            self._index_invoice(job)
         except Exception as e:  # report any failure on the job instead of losing it
             log.exception("job %s failed", job.id)
             self._update(job, status=JobStatus.FAILED, error=f"{type(e).__name__}: {e}")

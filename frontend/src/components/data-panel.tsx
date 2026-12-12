@@ -12,6 +12,7 @@ import {
 import { useEffect, useState } from "react"
 
 import { InvoiceChecks } from "@/components/invoice-checks"
+import { InvoiceLinks } from "@/components/invoice-links"
 import { SOURCE_STATUS, SourceDot } from "@/components/status-badges"
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import { Badge } from "@/components/ui/badge"
@@ -41,6 +42,8 @@ interface Props {
   corrections: Correction[]
   emptyFields: EmptyField[]
   invoiceChecks?: InvoiceCheck[] | null
+  vendor?: JobDetail["vendor"]
+  duplicates?: JobDetail["duplicates"]
   selected: SourceRef | null
   onSelect: (source: SourceRef) => void
   onJobChange: (job: JobDetail) => void
@@ -56,6 +59,8 @@ export function DataPanel({
   corrections,
   emptyFields,
   invoiceChecks,
+  vendor,
+  duplicates,
   selected,
   onSelect,
   onJobChange,
@@ -174,6 +179,10 @@ export function DataPanel({
 
       {invoiceChecks && (
         <InvoiceChecks checks={invoiceChecks} stale={drafts.size > 0} onFocusField={focusField} />
+      )}
+
+      {vendor && (
+        <InvoiceLinks jobId={jobId} vendor={vendor} duplicates={duplicates ?? []} onJobChange={onJobChange} />
       )}
 
       {result.conflicts.length > 0 && (

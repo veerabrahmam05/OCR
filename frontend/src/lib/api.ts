@@ -1,4 +1,12 @@
-import type { CorrectionValue, JobDetail, JobOptions, JobSummary, SettingsView } from "@/lib/types"
+import type {
+  CorrectionValue,
+  JobDetail,
+  JobOptions,
+  JobSummary,
+  SettingsView,
+  VendorDetail,
+  VendorSummary,
+} from "@/lib/types"
 
 // Inlined at build time (NEXT_PUBLIC_*). Set it in frontend/.env.local.
 export const API_URL = (process.env.NEXT_PUBLIC_API_URL ?? "http://127.0.0.1:8000").replace(/\/$/, "")
@@ -81,6 +89,18 @@ export const api = {
     }),
   revertCorrection: (id: string, field: string) =>
     request<JobDetail>(`/jobs/${id}/corrections?field=${encodeURIComponent(field)}`, { method: "DELETE" }),
+  vendors: () => request<VendorSummary[]>("/vendors"),
+  vendor: (id: number) => request<VendorDetail>(`/vendors/${id}`),
+  /** Confirm or change an invoice's vendor: an existing one by id, or a new one by name. */
+  setVendor: (jobId: string, choice: { vendor_id: number } | { name: string }) =>
+    request<JobDetail>(`/jobs/${jobId}/vendor`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(choice),
+    }),
+  /** Say that another invoice is not a duplicate of this one (or take that back). */
+  setDuplicateDismissed: (jobId: string, otherId: string, dismissed: boolean) =>
+    request<JobDetail>(`/jobs/${jobId}/duplicates/${otherId}/dismissal`, { method: dismissed ? "PUT" : "DELETE" }),
   pageImageUrl: (id: string, page: number, dpi: number) =>
     `${API_URL}/jobs/${id}/pages/${page}/image?dpi=${dpi}`,
 }

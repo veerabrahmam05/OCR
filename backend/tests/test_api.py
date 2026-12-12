@@ -548,3 +548,177 @@ def test_other_jobs_have_no_invoice_checks(api, invoice_pdf):
     factory.replies.append({"data": {"fields": []}, "sources": []})
     job = wait(client, submit(client, invoice_pdf, instructions="the PO number").json()["id"])
     assert job["invoice_checks"] is None
+
+
+# --- vendors and duplicate invoices --------------------------------------------------------
+
+
+def invoice_reply(number="INV-1", total=410.0, date="2026-11-12", vendor="Steel Co", tax_id=None, currency="EUR"):
+    data = {"invoice_number": number, "invoice_date": date, "total": total, "currency": currency, "line_items": []}
+    if vendor or tax_id:
+        data["seller"] = {"name": vendor, "tax_id": tax_id}
+    return {"data": data, "sources": []}
+
+
+def invoice(api, pdf, **fields) -> dict:
+    client, factory = api
+    factory.replies.clear()  # every provider copies the queue, so an old reply would be used again
+    job_id = done_invoice_job(client, factory, pdf, reply=invoice_reply(**fields))
+    return client.get(f"/jobs/{job_id}").json()
+
+
+def duplicates(client, job_id) -> dict[str, str]:
+    return {d["job_id"]: d["level"] for d in client.get(f"/jobs/{job_id}").json()["duplicates"]}
+
+
+def test_a_vendor_written_differently_is_still_one_vendor(api, invoice_pdf):
+    client, _ = api
+    a = invoice(api, invoice_pdf, number="1", vendor="Steel Co", tax_id="GB 123 456 789")
+    b = invoice(api, invoice_pdf, number="2", vendor="STEEL COMPANY LTD", tax_id=None)  # matched by name
+    c = invoice(api, invoice_pdf, number="3", vendor="Something Else", tax_id="gb123456789")  # matched by tax ID
+    d = invoice(api, invoice_pdf, number="4", vendor="Other Supplies")
+    vendor_ids = [j["vendor"]["vendor"]["id"] for j in (a, b, c, d)]
+    assert vendor_ids[0] == vendor_ids[1] == vendor_ids[2] != vendor_ids[3]
+    assert a["vendor"]["confirmed"] is False
+
+    vendors = {v["id"]: v for v in client.get("/vendors").json()}
+    assert vendors[vendor_ids[0]]["invoice_count"] == 3 and vendors[vendor_ids[3]]["invoice_count"] == 1
+    assert vendors[vendor_ids[0]]["tax_id"] == "GB 123 456 789"  # learned, though the first invoice had it already
+    listing = client.get(f"/vendors/{vendor_ids[0]}").json()
+    assert {i["job_id"] for i in listing["invoices"]} == {a["id"], b["id"], c["id"]}
+    assert client.get("/vendors/999999").status_code == 404
+
+
+def test_tax_id_learned_from_a_later_invoice(api, invoice_pdf):
+    client, _ = api
+    invoice(api, invoice_pdf, number="1", vendor="Steel Co", tax_id=None)
+    b = invoice(api, invoice_pdf, number="2", vendor="Steel Co Ltd", tax_id="DE 999 888 777")
+    (vendor,) = client.get("/vendors").json()
+    assert vendor["tax_id"] == "DE 999 888 777" and vendor["id"] == b["vendor"]["vendor"]["id"]
+
+
+def test_different_tax_ids_are_different_vendors_even_with_the_same_name(api, invoice_pdf):
+    a = invoice(api, invoice_pdf, number="1", vendor="Steel Co", tax_id="GB 111 111 111")
+    b = invoice(api, invoice_pdf, number="2", vendor="Steel Co", tax_id="GB 222 222 222")
+    assert a["vendor"]["vendor"]["id"] != b["vendor"]["vendor"]["id"]
+
+
+def test_duplicates_are_found_at_three_levels_and_both_ways(api, invoice_pdf):
+    client, _ = api
+    first = invoice(api, invoice_pdf, number="INV-0042", total=410.0)
+    exact = invoice(api, invoice_pdf, number="inv 42", total=410.0)
+    clash = invoice(api, invoice_pdf, number="42", total=450.0)  # same number, other total
+    likely = invoice(api, invoice_pdf, number="77", total=410.0)  # other number, same total and date
+    other = invoice(api, invoice_pdf, number="99", total=12.0, date="2026-01-01")
+    foreign = invoice(api, invoice_pdf, number="42", total=410.0, currency="USD")
+
+    assert first["duplicates"] == []  # nothing came before it
+    got = duplicates(client, first["id"])
+    assert got == {exact["id"]: "exact", clash["id"]: "possible", likely["id"]: "likely"}
+    assert [d["level"] for d in client.get(f"/jobs/{first['id']}").json()["duplicates"]] == [
+        "exact", "likely", "possible",
+    ]  # fmt: skip
+    # Looked at from the other side.
+    assert duplicates(client, exact["id"])[first["id"]] == "exact"
+    assert duplicates(client, other["id"]) == {} and duplicates(client, foreign["id"]) == {}
+    dup = client.get(f"/jobs/{first['id']}").json()["duplicates"][0]
+    assert dup["filename"] and dup["invoice_number"] == "inv 42" and dup["total"] == 410.0
+
+
+def test_a_correction_moves_an_invoice_in_or_out_of_a_duplicate_group(api, invoice_pdf):
+    client, _ = api
+    first = invoice(api, invoice_pdf, number="42")
+    second = invoice(api, invoice_pdf, number="43", date="2026-12-01")
+    assert duplicates(client, first["id"]) == {}
+
+    save(client, second["id"], {"invoice_number": "42"})  # OCR had misread it
+    assert duplicates(client, first["id"]) == {second["id"]: "exact"}
+    client.delete(f"/jobs/{second['id']}/corrections", params={"field": "invoice_number"})
+    assert duplicates(client, first["id"]) == {}
+
+    # Correcting the seller moves the invoice to another vendor.
+    save(client, second["id"], {"seller.name": "Brand New Ltd"})
+    assert client.get(f"/jobs/{second['id']}").json()["vendor"]["vendor"]["name"] == "Brand New Ltd"
+    assert len(client.get("/vendors").json()) == 2
+
+
+def test_dismissed_duplicates_stay_listed_but_marked(api, invoice_pdf):
+    client, _ = api
+    a = invoice(api, invoice_pdf, number="42")
+    b = invoice(api, invoice_pdf, number="42")
+    r = client.put(f"/jobs/{a['id']}/duplicates/{b['id']}/dismissal")
+    assert r.status_code == 200 and r.json()["duplicates"][0]["dismissed"] is True
+    assert client.get(f"/jobs/{b['id']}").json()["duplicates"][0]["dismissed"] is True  # for both
+    r = client.delete(f"/jobs/{b['id']}/duplicates/{a['id']}/dismissal")
+    assert r.json()["duplicates"][0]["dismissed"] is False
+    assert client.put(f"/jobs/{a['id']}/duplicates/{'0' * 32}/dismissal").status_code == 404
+
+
+def test_a_similar_vendor_is_suggested_not_merged(api, invoice_pdf):
+    client, _ = api
+    a = invoice(api, invoice_pdf, number="1", vendor="Nordic Metals", total=99.0)
+    b = invoice(api, invoice_pdf, number="2", vendor="Nordic Metal Works", total=99.0)
+    assert b["vendor"]["vendor"]["id"] != a["vendor"]["vendor"]["id"]
+    assert b["vendor"]["suggestion"]["id"] == a["vendor"]["vendor"]["id"]
+    assert duplicates(client, b["id"]) == {a["id"]: "possible"}  # same total and date, similar vendor
+
+
+def test_the_reviewer_can_confirm_change_or_create_the_vendor(api, invoice_pdf):
+    client, _ = api
+    a = invoice(api, invoice_pdf, number="1", vendor="Nordic Metals")
+    b = invoice(api, invoice_pdf, number="2", vendor="Nordic Metal Works")
+    vendor_a = a["vendor"]["vendor"]["id"]
+
+    job = client.put(f"/jobs/{b['id']}/vendor", json={"vendor_id": vendor_a}).json()
+    assert job["vendor"] == {"vendor": job["vendor"]["vendor"], "confirmed": True, "suggestion": None}
+    assert job["vendor"]["vendor"]["id"] == vendor_a
+    assert len(client.get("/vendors").json()) == 1  # b's own vendor was left with nothing and is gone
+
+    save(client, b["id"], {"seller.name": "Completely Different"})  # the choice sticks
+    assert client.get(f"/jobs/{b['id']}").json()["vendor"]["vendor"]["id"] == vendor_a
+
+    job = client.put(f"/jobs/{b['id']}/vendor", json={"name": "Nordic Group"}).json()
+    assert job["vendor"]["vendor"]["name"] == "Nordic Group" and job["vendor"]["confirmed"] is True
+    assert len(client.get("/vendors").json()) == 2
+
+    put = lambda body: client.put(f"/jobs/{b['id']}/vendor", json=body)
+    assert put({}).status_code == 422 and put({"vendor_id": 1, "name": "x"}).status_code == 422
+    assert put({"vendor_id": 99999}).status_code == 404
+
+
+def test_vendor_endpoints_need_an_invoice_job_with_data(api, invoice_pdf):
+    client, factory = api
+    factory.replies.append({"data": {"fields": []}, "sources": []})
+    other = wait(client, submit(client, invoice_pdf, instructions="the PO number").json()["id"])
+    assert other["vendor"] is None and other["duplicates"] is None
+    assert client.put(f"/jobs/{other['id']}/vendor", json={"name": "X"}).status_code == 409
+
+
+def test_deleting_an_invoice_removes_its_vendor_and_duplicate_flags(api, invoice_pdf):
+    client, _ = api
+    a = invoice(api, invoice_pdf, number="42", vendor="Only Here Ltd")
+    b = invoice(api, invoice_pdf, number="42", vendor="Steel Co")
+    c = invoice(api, invoice_pdf, number="42", vendor="Steel Co")
+    assert client.delete(f"/jobs/{a['id']}").status_code == 204
+    assert [v["name"] for v in client.get("/vendors").json()] == ["Steel Co"]  # its vendor went with it
+    assert client.delete(f"/jobs/{c['id']}").status_code == 204
+    assert duplicates(client, b["id"]) == {}
+
+
+def test_invoices_finished_before_indexing_are_indexed_on_startup(base_settings, invoice_pdf, tmp_path):
+    settings, engine = base_settings
+    settings = with_data_dir(settings, tmp_path)
+    factory = Factory()
+    with TestClient(create_app(settings, factory, engine)) as client:
+        a = invoice((client, factory), invoice_pdf, number="42")
+        b = invoice((client, factory), invoice_pdf, number="42")
+        before = client.get(f"/jobs/{b['id']}").json()
+        with client.app.state.manager.store.transaction() as db:  # as if made by an older version
+            db.execute("DELETE FROM invoice_index")
+        assert client.get(f"/jobs/{b['id']}").json()["duplicates"] is None
+
+    with TestClient(create_app(settings, Factory(), engine)) as client:
+        after = client.get(f"/jobs/{b['id']}").json()
+        assert after["duplicates"] == before["duplicates"] == [
+            {**before["duplicates"][0], "job_id": a["id"]},
+        ]
