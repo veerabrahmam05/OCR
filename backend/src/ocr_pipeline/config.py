@@ -210,6 +210,33 @@ class StorageSettings(BaseModel):
         return self.data_dir if self.data_dir.is_absolute() else BACKEND_DIR / self.data_dir
 
 
+class EmailSettings(BaseModel):
+    """Invoices arriving by email (IMAP). Off by default.
+
+    The login never lives here: EMAIL_IMAP_USER and EMAIL_IMAP_PASSWORD come from the
+    environment or backend/.env. The mailbox is only read, never changed.
+    """
+
+    enabled: bool = False
+    host: str = ""
+    port: int = Field(993, ge=1, le=65535)
+    folder: str = "INBOX"
+    poll_seconds: int = Field(300, ge=30)
+    # Only mail from these senders is read: an address ("ap@vendor.com") or a whole domain
+    # ("@vendor.com"). Empty = anyone, which lets strangers spend your LLM credits.
+    allowed_senders: list[str] = Field(default_factory=list)
+    # False: on the first connection, ignore mail already in the folder and take only new mail.
+    import_existing: bool = False
+    max_attachment_mb: int = Field(20, ge=1, le=100)
+    max_per_message: int = Field(10, ge=1, le=50)
+
+    @model_validator(mode="after")
+    def _need_host(self) -> EmailSettings:
+        if self.enabled and not self.host.strip():
+            raise ValueError("email.host is required when email.enabled is true")
+        return self
+
+
 class Settings(BaseModel):
     classifier: ClassifierSettings = Field(default_factory=ClassifierSettings)
     ocr: OcrSettings = Field(default_factory=OcrSettings)
@@ -219,6 +246,7 @@ class Settings(BaseModel):
     documents: DocumentSettings = Field(default_factory=DocumentSettings)
     api: ApiSettings = Field(default_factory=ApiSettings)
     storage: StorageSettings = Field(default_factory=StorageSettings)
+    email: EmailSettings = Field(default_factory=EmailSettings)
 
 
 LOCAL_CONFIG_NAME = "local.toml"

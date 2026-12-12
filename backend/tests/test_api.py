@@ -1026,3 +1026,10 @@ def test_a_deleted_invoice_drops_out_of_an_export_and_exports_survive_a_restart(
         assert client.get("/exports").json()[0]["id"] == export_id
         assert client.get(f"/jobs/{a['id']}").json()["review"]["status"] == "exported"
         assert read_zip(client.get(f"/exports/{export_id}/download").content)["invoices.csv"][0]["invoice_number"] == "1"
+
+
+def test_email_intake_is_off_by_default(api):
+    client, _ = api
+    status = client.get("/email").json()
+    assert status["enabled"] is False and status["recent"] == [] and status["last_error"] is None
+    assert client.post("/email/poll").status_code == 409

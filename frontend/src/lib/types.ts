@@ -143,6 +143,22 @@ export interface JobDetail extends JobSummary {
 
 export type ReviewStatus = "needs_review" | "approved" | "rejected" | "exported"
 
+export interface EmailMessage {
+  sender: string | null
+  subject: string | null
+  outcome: "imported" | "partly_imported" | "no_pdf" | "sender_not_allowed" | "too_large" | "duplicate_file"
+  job_ids: string[]
+  handled_at: string
+}
+
+export interface EmailStatus {
+  enabled: boolean
+  last_poll_at: string | null
+  last_error: string | null
+  last_imported: number
+  recent: EmailMessage[]
+}
+
 export interface ExportSummary {
   id: number
   created_at: string

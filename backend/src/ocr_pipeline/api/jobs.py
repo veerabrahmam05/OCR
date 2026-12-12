@@ -192,6 +192,9 @@ class JobManager:
         self._pool.submit(self._run, job)
         return job
 
+    def exists(self, job_id: str) -> bool:
+        return job_id in self._jobs
+
     def get(self, job_id: str) -> Job | None:
         return self._jobs.get(job_id)
 

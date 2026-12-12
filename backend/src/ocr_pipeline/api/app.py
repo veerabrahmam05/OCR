@@ -31,6 +31,8 @@ from ocr_pipeline.api.options import JobOptions
 from ocr_pipeline.api.views import (
     ApprovalRequest,
     CorrectionBatch,
+    EmailMessageView,
+    EmailStatusView,
     ExportRequest,
     ExportView,
     InvoiceList,
@@ -56,6 +58,7 @@ from ocr_pipeline.config import (
 )
 from ocr_pipeline.extract import OcrEngine
 from ocr_pipeline.invoices.export import to_json, to_zip
+from ocr_pipeline.invoices.intake import EmailIntake
 from ocr_pipeline.llm import create_provider
 from ocr_pipeline.schemas import BUILTIN_SCHEMAS
 
@@ -67,10 +70,13 @@ def create_app(
 ) -> FastAPI:
     settings = settings or load_settings()
     manager = JobManager(settings, provider_factory, engine)
+    intake = EmailIntake(settings.email, manager)
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
+        intake.start()
         yield
+        intake.stop()
         manager.shutdown()
 
     app = FastAPI(title="OCR pipeline", version="0.1.0", lifespan=lifespan)
@@ -280,6 +286,32 @@ def create_app(
         return InvoiceList(
             items=[InvoiceRowView(**vars(r)) for r in rows], counts=manager.invoices.status_counts()
         )
+
+    def email_status() -> EmailStatusView:
+        s = intake.status()
+        return EmailStatusView(
+            enabled=s.enabled,
+            last_poll_at=s.last_poll_at,
+            last_error=s.last_error,
+            last_imported=s.last_imported,
+            recent=[
+                EmailMessageView(sender=m.sender, subject=m.subject, outcome=m.outcome, job_ids=m.job_ids, handled_at=m.handled_at)
+                for m in s.recent
+            ],
+        )
+
+    @app.get("/email", response_model=EmailStatusView)
+    def get_email() -> EmailStatusView:
+        """Invoice intake by email: whether it is on, when it last looked, and what it did with recent mail."""
+        return email_status()
+
+    @app.post("/email/poll", response_model=EmailStatusView)
+    def poll_email() -> EmailStatusView:
+        """Look at the mailbox now instead of waiting for the next check."""
+        if not settings.email.enabled:
+            raise HTTPException(status.HTTP_409_CONFLICT, "email intake is switched off (email.enabled)")
+        intake.poll()
+        return email_status()
 
     @app.post("/exports", response_model=ExportView, status_code=status.HTTP_201_CREATED)
     def create_export(body: ExportRequest | None = None) -> ExportView:

@@ -4,6 +4,7 @@ import Link from "next/link"
 import { DownloadIcon, Loader2Icon } from "lucide-react"
 import { useEffect, useState } from "react"
 
+import { EmailIntake } from "@/components/email-intake"
 import { REVIEW_STATUS } from "@/components/invoice-review"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -48,7 +49,7 @@ export function InvoiceQueue() {
     return () => clearTimeout(timer)
   }, [search])
 
-  const { data, error } = usePolling(
+  const { data, error, refresh } = usePolling(
     () => api.invoices({ status: tab === "all" ? undefined : tab, q, sort }),
     5000,
     undefined,
@@ -85,6 +86,7 @@ export function InvoiceQueue() {
         </CardDescription>
       </CardHeader>
       <CardContent className="flex flex-col gap-4">
+        <EmailIntake onImported={refresh} />
         <div className="flex flex-wrap items-center gap-3">
           <Tabs value={tab} onValueChange={(v) => setTab(v as Tab)}>
             <TabsList>

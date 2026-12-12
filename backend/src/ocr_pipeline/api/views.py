@@ -146,6 +146,22 @@ class RejectionRequest(BaseModel):
     reason: str = Field(min_length=1, max_length=2000)
 
 
+class EmailMessageView(BaseModel):
+    sender: str | None
+    subject: str | None
+    outcome: str  # imported | partly_imported | no_pdf | sender_not_allowed | too_large | duplicate_file
+    job_ids: list[str]
+    handled_at: datetime
+
+
+class EmailStatusView(BaseModel):
+    enabled: bool
+    last_poll_at: datetime | None
+    last_error: str | None
+    last_imported: int
+    recent: list[EmailMessageView]
+
+
 class ExportRequest(BaseModel):
     # Which invoices to export; leave it out for every approved invoice that was not exported yet.
     job_ids: list[str] | None = Field(None, min_length=1, max_length=2000)

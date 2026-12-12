@@ -1,5 +1,6 @@
 import type {
   CorrectionValue,
+  EmailStatus,
   ExportSummary,
   InvoiceList,
   InvoiceSort,
@@ -114,6 +115,8 @@ export const api = {
   reopen: (id: string) => post<JobDetail>(`/jobs/${id}/reopen`, {}),
   /** Export the approved invoices (all not yet exported, or `jobIds`). They become "exported" and stay locked. */
   createExport: (jobIds?: string[]) => post<ExportSummary>("/exports", jobIds ? { job_ids: jobIds } : {}),
+  emailStatus: () => request<EmailStatus>("/email"),
+  pollEmail: () => post<EmailStatus>("/email/poll", {}),
   exports: () => request<ExportSummary[]>("/exports"),
   exportUrl: (id: number, format: "csv" | "json") => `${API_URL}/exports/${id}/download?format=${format}`,
   invoices: (params: { status?: ReviewStatus; q?: string; sort?: InvoiceSort }) => {

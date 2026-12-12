@@ -91,3 +91,17 @@ page_image_max_dpi = 200
 # until deleted. Relative paths are resolved against backend/.
 [storage]
 data_dir = "data"                # data/ocr.db + data/jobs/{id}/
+
+# Invoices by email: PDF attachments of new mail become invoice jobs. Login comes from
+# EMAIL_IMAP_USER / EMAIL_IMAP_PASSWORD (environment or backend/.env), never from here.
+# The mailbox is only read: nothing is marked as read, moved or deleted.
+[email]
+enabled = false
+host = ""                        # e.g. "imap.gmail.com"
+port = 993                       # IMAP over SSL
+folder = "INBOX"
+poll_seconds = 300
+allowed_senders = []             # ["ap@vendor.com", "@othervendor.com"]; empty = anyone
+import_existing = false          # false: skip mail already in the folder on first connect
+max_attachment_mb = 20
+max_per_message = 10
