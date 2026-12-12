@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from contextlib import asynccontextmanager
-from typing import get_args
+from typing import Literal, get_args
 
 import pymupdf
 from fastapi import (
@@ -20,13 +20,23 @@ from fastapi import (
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import ValidationError
 
-from ocr_pipeline.api.jobs import PDF_LOCK, CorrectionError, JobManager, ProviderFactory
+from ocr_pipeline.api.jobs import (
+    PDF_LOCK,
+    ApprovalBlocked,
+    CorrectionError,
+    JobManager,
+    ProviderFactory,
+)
 from ocr_pipeline.api.options import JobOptions
 from ocr_pipeline.api.views import (
+    ApprovalRequest,
     CorrectionBatch,
+    InvoiceList,
+    InvoiceRowView,
     JobDetail,
     JobSummary,
     ProviderInfo,
+    RejectionRequest,
     SchemaInfo,
     SettingsView,
     VendorChoice,
@@ -141,7 +151,9 @@ def create_app(
         return [JobSummary.of(j) for j in manager.list()]
 
     def detail(job, include_words: bool = False) -> JobDetail:
-        return JobDetail.of(job, manager.document(job), manager.result(job), include_words, manager.invoice_links(job))
+        return JobDetail.of(
+            job, manager.document(job), manager.result(job), include_words, manager.invoice_links(job), manager.review(job)
+        )
 
     @app.get("/jobs/{job_id}", response_model=JobDetail)
     def job_detail(job_id: str, include_words: bool = False) -> JobDetail:
@@ -183,10 +195,18 @@ def create_app(
             raise HTTPException(status.HTTP_409_CONFLICT, "not an invoice job with extracted data")
         return job
 
+    def editable_invoice_job(job_id: str):
+        job = invoice_job(job_id)
+        try:
+            manager.require_editable(job)  # approved and rejected invoices are locked
+        except RuntimeError as e:
+            raise HTTPException(status.HTTP_409_CONFLICT, str(e)) from e
+        return job
+
     @app.put("/jobs/{job_id}/vendor", response_model=JobDetail)
     def choose_vendor(job_id: str, body: VendorChoice) -> JobDetail:
         """Confirm or change the invoice's vendor: give an existing ``vendor_id`` or a new ``name``."""
-        job = invoice_job(job_id)
+        job = editable_invoice_job(job_id)
         try:
             manager.invoices.set_vendor(job.id, body.vendor_id, body.name)
         except ValueError as e:
@@ -198,7 +218,7 @@ def create_app(
     @app.put("/jobs/{job_id}/duplicates/{other_id}/dismissal", response_model=JobDetail)
     def dismiss_duplicate(job_id: str, other_id: str) -> JobDetail:
         """Say that another invoice looked at is not a duplicate of this one."""
-        job = invoice_job(job_id)
+        job = editable_invoice_job(job_id)
         get_job(other_id)
         manager.invoices.dismiss(job.id, other_id)
         return detail(job)
@@ -206,9 +226,57 @@ def create_app(
     @app.delete("/jobs/{job_id}/duplicates/{other_id}/dismissal", response_model=JobDetail)
     def restore_duplicate(job_id: str, other_id: str) -> JobDetail:
         """Undo a dismissal: the other invoice is shown as a possible duplicate again."""
-        job = invoice_job(job_id)
+        job = editable_invoice_job(job_id)
         manager.invoices.restore(job.id, other_id)
         return detail(job)
+
+    @app.post("/jobs/{job_id}/approve", response_model=JobDetail)
+    def approve_invoice(job_id: str, body: ApprovalRequest | None = None) -> JobDetail:
+        """Approve an invoice, which locks it. If checks fail or an exact duplicate is undismissed,
+        the answer is 409 listing them, unless ``override_note`` says why to approve anyway."""
+        job = invoice_job(job_id)
+        try:
+            manager.approve(job, body.override_note if body else None)
+        except ApprovalBlocked as e:
+            detail_ = [{"loc": b.fields, "msg": b.message, "type": "blocked"} for b in e.blockers]
+            raise HTTPException(status.HTTP_409_CONFLICT, detail_) from e
+        except RuntimeError as e:
+            raise HTTPException(status.HTTP_409_CONFLICT, str(e)) from e
+        return detail(job)
+
+    @app.post("/jobs/{job_id}/reject", response_model=JobDetail)
+    def reject_invoice(job_id: str, body: RejectionRequest) -> JobDetail:
+        """Reject an invoice, with the reason. Rejected invoices are ignored when looking for duplicates."""
+        job = invoice_job(job_id)
+        try:
+            manager.reject(job, body.reason)
+        except ValueError as e:
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(e)) from e
+        except RuntimeError as e:
+            raise HTTPException(status.HTTP_409_CONFLICT, str(e)) from e
+        return detail(job)
+
+    @app.post("/jobs/{job_id}/reopen", response_model=JobDetail)
+    def reopen_invoice(job_id: str) -> JobDetail:
+        """Put an approved or rejected invoice back to waiting for review, so it can be changed."""
+        job = invoice_job(job_id)
+        try:
+            manager.reopen(job)
+        except RuntimeError as e:
+            raise HTTPException(status.HTTP_409_CONFLICT, str(e)) from e
+        return detail(job)
+
+    @app.get("/invoices", response_model=InvoiceList)
+    def list_invoices(
+        status_: Literal["needs_review", "approved", "rejected"] | None = Query(None, alias="status"),
+        q: str | None = Query(None, max_length=200, description="file name, vendor or invoice number"),
+        sort: Literal["recent", "due", "date", "total", "vendor"] = "recent",
+    ) -> InvoiceList:
+        """The review queue: finished invoices with their status, newest first unless sorted otherwise."""
+        rows = manager.invoices.list_invoices(status_, q, sort)
+        return InvoiceList(
+            items=[InvoiceRowView(**vars(r)) for r in rows], counts=manager.invoices.status_counts()
+        )
 
     @app.get("/vendors", response_model=list[VendorSummaryView])
     def list_vendors() -> list[VendorSummaryView]:

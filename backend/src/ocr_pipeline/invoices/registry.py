@@ -9,12 +9,14 @@ themselves: by tax ID, else by a similar name. A reviewer's choice of vendor sti
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
 from ocr_pipeline.api.store import JobStore
+from ocr_pipeline.invoices.checks import check_invoice
 from ocr_pipeline.invoices.duplicates import (
     LEVELS,
     Entry,
@@ -50,8 +52,11 @@ CREATE TABLE IF NOT EXISTS invoice_index (
     number_raw          TEXT,
     number_key          TEXT,
     invoice_date        TEXT,
+    due_date            TEXT,
     total_cents         INTEGER,
     currency            TEXT,
+    check_errors        INTEGER,
+    check_warnings      INTEGER,
     updated_at          TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS invoice_index_vendor ON invoice_index(vendor_id);
@@ -61,7 +66,38 @@ CREATE TABLE IF NOT EXISTS duplicate_dismissals (
     created_at TEXT NOT NULL,
     PRIMARY KEY (job_a, job_b)
 );
+CREATE TABLE IF NOT EXISTS invoice_review (
+    job_id     TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
+    status     TEXT NOT NULL,
+    note       TEXT,
+    decided_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS invoice_events (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    job_id      TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+    kind        TEXT NOT NULL,
+    detail_json TEXT,
+    created_at  TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS invoice_events_job ON invoice_events(job_id);
 """
+
+# Added after the first release of invoice_index: older databases get them on startup.
+_ADDED_COLUMNS = {"due_date": "TEXT", "check_errors": "INTEGER", "check_warnings": "INTEGER"}
+
+# An invoice without a review row is waiting for review. (Statuses are plain text, so a later
+# one such as "exported" needs no migration.)
+NEEDS_REVIEW = "needs_review"
+APPROVED = "approved"
+REJECTED = "rejected"
+SORTS = {
+    "recent": "j.created_at DESC",
+    "due": "(i.due_date IS NULL), i.due_date ASC, j.created_at DESC",
+    "date": "(i.invoice_date IS NULL), i.invoice_date DESC, j.created_at DESC",
+    "total": "(i.total_cents IS NULL), i.total_cents DESC, j.created_at DESC",
+    "vendor": "(v.name IS NULL), lower(v.name), j.created_at DESC",
+}
+_STATUS = "COALESCE(r.status, 'needs_review')"
 
 
 @dataclass(frozen=True)
@@ -89,6 +125,37 @@ class Duplicate:
     invoice_date: str | None
     total: float | None
     currency: str | None
+
+
+@dataclass(frozen=True)
+class Review:
+    status: str
+    note: str | None  # the reason for a rejection, or why approval went ahead despite blockers
+    decided_at: datetime | None  # None while it waits for review
+
+
+@dataclass(frozen=True)
+class Event:
+    kind: str
+    detail: dict[str, Any]
+    created_at: datetime
+
+
+@dataclass(frozen=True)
+class InvoiceRow:
+    job_id: str
+    filename: str
+    status: str
+    vendor_id: int | None
+    vendor_name: str | None
+    invoice_number: str | None
+    invoice_date: str | None
+    due_date: str | None
+    total: float | None
+    currency: str | None
+    check_errors: int
+    check_warnings: int
+    created_at: datetime
 
 
 @dataclass(frozen=True)
@@ -129,12 +196,19 @@ class InvoiceRegistry:
     def __init__(self, store: JobStore):
         self.store = store
         store.add_tables(_TABLES)
+        with store.transaction() as db:
+            have = {r["name"] for r in db.execute("PRAGMA table_info(invoice_index)")}
+            for column, kind in _ADDED_COLUMNS.items():
+                if column not in have:
+                    db.execute(f"ALTER TABLE invoice_index ADD COLUMN {column} {kind}")
 
     # --- keeping the index up to date ------------------------------------------------
 
     def indexed(self, job_id: str) -> bool:
+        """Whether the invoice is in the index with every value (an older row lacks the check counts)."""
         with self.store.transaction() as db:
-            return db.execute("SELECT 1 FROM invoice_index WHERE job_id = ?", (job_id,)).fetchone() is not None
+            row = db.execute("SELECT check_errors FROM invoice_index WHERE job_id = ?", (job_id,)).fetchone()
+            return row is not None and row["check_errors"] is not None
 
     def reindex(self, job_id: str, data: dict[str, Any]) -> None:
         """Record the invoice's current (corrected) data and find its vendor."""
@@ -143,6 +217,8 @@ class InvoiceRegistry:
         number = _text(data.get("invoice_number"))
         date = _text(data.get("invoice_date"))
         currency = _text(data.get("currency"))
+        failed = [c for c in check_invoice(data) if c.status == "failed"]
+        errors = sum(c.severity == "error" for c in failed)
         with self.store.transaction() as db:
             row = db.execute(
                 "SELECT vendor_id, vendor_confirmed FROM invoice_index WHERE job_id = ?", (job_id,)
@@ -154,22 +230,27 @@ class InvoiceRegistry:
                 confirmed = 0
             db.execute(
                 """INSERT INTO invoice_index (job_id, vendor_id, vendor_confirmed, suggested_vendor_id,
-                       seller_name, seller_tax_id, number_raw, number_key, invoice_date, total_cents,
-                       currency, updated_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                       seller_name, seller_tax_id, number_raw, number_key, invoice_date, due_date,
+                       total_cents, currency, check_errors, check_warnings, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                    ON CONFLICT(job_id) DO UPDATE SET vendor_id=excluded.vendor_id,
                        vendor_confirmed=excluded.vendor_confirmed,
                        suggested_vendor_id=excluded.suggested_vendor_id,
                        seller_name=excluded.seller_name, seller_tax_id=excluded.seller_tax_id,
                        number_raw=excluded.number_raw, number_key=excluded.number_key,
-                       invoice_date=excluded.invoice_date, total_cents=excluded.total_cents,
-                       currency=excluded.currency, updated_at=excluded.updated_at""",
+                       invoice_date=excluded.invoice_date, due_date=excluded.due_date,
+                       total_cents=excluded.total_cents, currency=excluded.currency,
+                       check_errors=excluded.check_errors, check_warnings=excluded.check_warnings,
+                       updated_at=excluded.updated_at""",
                 (
                     job_id, vendor_id, confirmed, suggested, name, tax_id, number,
-                    normalize_invoice_number(number), date, _cents(data.get("total")),
-                    currency.upper() if currency else None, _now(),
+                    normalize_invoice_number(number), date, _text(data.get("due_date")),
+                    _cents(data.get("total")), currency.upper() if currency else None,
+                    errors, len(failed) - errors, _now(),
                 ),
             )  # fmt: skip
+            if row is None:
+                self._log(db, job_id, "extracted")
             self._drop_unused_vendors(db)
 
     def forget(self, job_id: str) -> None:
@@ -262,6 +343,8 @@ class InvoiceRegistry:
                 "UPDATE invoice_index SET vendor_id = ?, vendor_confirmed = 1, suggested_vendor_id = NULL WHERE job_id = ?",
                 (vendor_id, job_id),
             )
+            chosen = self._get_vendor(db, vendor_id)
+            self._log(db, job_id, "vendor_changed", {"vendor": chosen.name if chosen else None})
             self._drop_unused_vendors(db)
 
     def vendors(self) -> list[VendorSummary]:
@@ -302,7 +385,8 @@ class InvoiceRegistry:
             marks = ",".join("?" * len(vendor_ids))
             others = db.execute(
                 f"""SELECT i.*, j.filename FROM invoice_index i JOIN jobs j ON j.id = i.job_id
-                    WHERE i.job_id != ? AND i.vendor_id IN ({marks})""",
+                    LEFT JOIN invoice_review r ON r.job_id = i.job_id
+                    WHERE i.job_id != ? AND i.vendor_id IN ({marks}) AND {_STATUS} != 'rejected'""",
                 (job_id, *vendor_ids),
             ).fetchall()
             dismissed = {
@@ -334,11 +418,104 @@ class InvoiceRegistry:
                 "INSERT OR IGNORE INTO duplicate_dismissals (job_a, job_b, created_at) VALUES (?, ?, ?)",
                 (a, b, _now()),
             )
+            self._log(db, job_id, "duplicate_dismissed", {"other": self._filename(db, other_id)})
 
     def restore(self, job_id: str, other_id: str) -> None:
         a, b = sorted((job_id, other_id))
         with self.store.transaction() as db:
             db.execute("DELETE FROM duplicate_dismissals WHERE job_a = ? AND job_b = ?", (a, b))
+            self._log(db, job_id, "duplicate_restored", {"other": self._filename(db, other_id)})
+
+    @staticmethod
+    def _filename(db: sqlite3.Connection, job_id: str) -> str | None:
+        row = db.execute("SELECT filename FROM jobs WHERE id = ?", (job_id,)).fetchone()
+        return row["filename"] if row else None
+
+    # --- review ----------------------------------------------------------------------
+
+    def review(self, job_id: str) -> Review | None:
+        """Where the invoice stands, or None if it is not in the index."""
+        with self.store.transaction() as db:
+            if db.execute("SELECT 1 FROM invoice_index WHERE job_id = ?", (job_id,)).fetchone() is None:
+                return None
+            row = db.execute("SELECT status, note, decided_at FROM invoice_review WHERE job_id = ?", (job_id,)).fetchone()
+        if row is None:
+            return Review(NEEDS_REVIEW, None, None)
+        return Review(row["status"], row["note"], datetime.fromisoformat(row["decided_at"]))
+
+    def set_status(self, job_id: str, status: str, kind: str, note: str | None = None, detail: dict | None = None) -> None:
+        """Move the invoice to ``status`` and log it as ``kind`` ("approved", "rejected", "reopened")."""
+        with self.store.transaction() as db:
+            if status == NEEDS_REVIEW:
+                db.execute("DELETE FROM invoice_review WHERE job_id = ?", (job_id,))
+            else:
+                db.execute(
+                    """INSERT INTO invoice_review (job_id, status, note, decided_at) VALUES (?, ?, ?, ?)
+                       ON CONFLICT(job_id) DO UPDATE SET status=excluded.status, note=excluded.note,
+                           decided_at=excluded.decided_at""",
+                    (job_id, status, note, _now()),
+                )
+            self._log(db, job_id, kind, ({"note": note} if note else {}) | (detail or {}))
+
+    def log(self, job_id: str, kind: str, detail: dict | None = None) -> None:
+        with self.store.transaction() as db:
+            self._log(db, job_id, kind, detail)
+
+    @staticmethod
+    def _log(db: sqlite3.Connection, job_id: str, kind: str, detail: dict | None = None) -> None:
+        db.execute(
+            "INSERT INTO invoice_events (job_id, kind, detail_json, created_at) VALUES (?, ?, ?, ?)",
+            (job_id, kind, json.dumps(detail) if detail else None, _now()),
+        )
+
+    def events(self, job_id: str) -> list[Event]:
+        """The invoice's history, oldest first."""
+        with self.store.transaction() as db:
+            rows = db.execute(
+                "SELECT kind, detail_json, created_at FROM invoice_events WHERE job_id = ? ORDER BY id", (job_id,)
+            ).fetchall()
+        return [
+            Event(r["kind"], json.loads(r["detail_json"]) if r["detail_json"] else {}, datetime.fromisoformat(r["created_at"]))
+            for r in rows
+        ]
+
+    def list_invoices(self, status: str | None = None, query: str | None = None, sort: str = "recent", limit: int = 500) -> list[InvoiceRow]:
+        """Indexed invoices for the review queue. ``query`` matches file name, vendor name or invoice number."""
+        where, args = [], []
+        if status:
+            where.append(f"{_STATUS} = ?")
+            args.append(status)
+        if query and query.strip():
+            where.append(
+                "instr(lower(COALESCE(j.filename, '') || ' ' || COALESCE(v.name, '') || ' ' || COALESCE(i.number_raw, '')), ?) > 0"
+            )
+            args.append(query.strip().lower())
+        sql = f"""SELECT i.*, j.filename, j.created_at AS job_created, v.name AS vendor_name, {_STATUS} AS status
+                  FROM invoice_index i JOIN jobs j ON j.id = i.job_id
+                  LEFT JOIN vendors v ON v.id = i.vendor_id
+                  LEFT JOIN invoice_review r ON r.job_id = i.job_id
+                  {"WHERE " + " AND ".join(where) if where else ""}
+                  ORDER BY {SORTS.get(sort, SORTS["recent"])} LIMIT ?"""
+        with self.store.transaction() as db:
+            rows = db.execute(sql, (*args, limit)).fetchall()
+        return [
+            InvoiceRow(
+                r["job_id"], r["filename"], r["status"], r["vendor_id"], r["vendor_name"], r["number_raw"],
+                r["invoice_date"], r["due_date"], r["total_cents"] / 100 if r["total_cents"] is not None else None,
+                r["currency"], r["check_errors"] or 0, r["check_warnings"] or 0, datetime.fromisoformat(r["job_created"]),
+            )
+            for r in rows
+        ]  # fmt: skip
+
+    def status_counts(self) -> dict[str, int]:
+        with self.store.transaction() as db:
+            rows = db.execute(
+                f"""SELECT {_STATUS} AS status, COUNT(*) AS n FROM invoice_index i
+                    LEFT JOIN invoice_review r ON r.job_id = i.job_id GROUP BY {_STATUS}"""
+            ).fetchall()
+        counts = {NEEDS_REVIEW: 0, APPROVED: 0, REJECTED: 0}
+        counts.update({r["status"]: r["n"] for r in rows})
+        return counts
 
 
 def _entry(row: sqlite3.Row) -> Entry:

@@ -1,8 +1,11 @@
 import type {
   CorrectionValue,
+  InvoiceList,
+  InvoiceSort,
   JobDetail,
   JobOptions,
   JobSummary,
+  ReviewStatus,
   SettingsView,
   VendorDetail,
   VendorSummary,
@@ -69,6 +72,9 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   return response.json() as Promise<T>
 }
 
+const post = <T>(path: string, body: unknown) =>
+  request<T>(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) })
+
 export const api = {
   settings: () => request<SettingsView>("/settings"),
   jobs: () => request<JobSummary[]>("/jobs"),
@@ -101,6 +107,17 @@ export const api = {
   /** Say that another invoice is not a duplicate of this one (or take that back). */
   setDuplicateDismissed: (jobId: string, otherId: string, dismissed: boolean) =>
     request<JobDetail>(`/jobs/${jobId}/duplicates/${otherId}/dismissal`, { method: dismissed ? "PUT" : "DELETE" }),
+  /** Approve an invoice (locks it). With blockers present, `overrideNote` says why to approve anyway. */
+  approve: (id: string, overrideNote?: string) => post<JobDetail>(`/jobs/${id}/approve`, overrideNote ? { override_note: overrideNote } : {}),
+  reject: (id: string, reason: string) => post<JobDetail>(`/jobs/${id}/reject`, { reason }),
+  reopen: (id: string) => post<JobDetail>(`/jobs/${id}/reopen`, {}),
+  invoices: (params: { status?: ReviewStatus; q?: string; sort?: InvoiceSort }) => {
+    const query = new URLSearchParams()
+    if (params.status) query.set("status", params.status)
+    if (params.q?.trim()) query.set("q", params.q.trim())
+    if (params.sort) query.set("sort", params.sort)
+    return request<InvoiceList>(`/invoices?${query}`)
+  },
   pageImageUrl: (id: string, page: number, dpi: number) =>
     `${API_URL}/jobs/${id}/pages/${page}/image?dpi=${dpi}`,
 }

@@ -116,6 +116,7 @@ export function JobView({ params }: { params: Promise<{ id: string }> }) {
                       invoiceChecks={job.invoice_checks}
                       vendor={job.vendor}
                       duplicates={job.duplicates}
+                      review={job.review}
                       selected={selected}
                       onSelect={select}
                       onJobChange={replaceJob}

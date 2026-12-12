@@ -32,7 +32,18 @@ from ocr_pipeline.api.store import (
 )
 from ocr_pipeline.config import LLMSettings, Settings
 from ocr_pipeline.extract import OcrEngine, create_engine
-from ocr_pipeline.invoices.registry import Duplicate, InvoiceRegistry, VendorLink
+from ocr_pipeline.invoices.checks import check_invoice
+from ocr_pipeline.invoices.registry import (
+    APPROVED,
+    NEEDS_REVIEW,
+    REJECTED,
+    Duplicate,
+    Event,
+    InvoiceRegistry,
+    Review,
+    VendorLink,
+)
+from ocr_pipeline.invoices.review import Blocker, find_blockers
 from ocr_pipeline.linking import link_sources
 from ocr_pipeline.linking.paths import assign, empty_fields, resolve
 from ocr_pipeline.llm import LLMProvider, create_provider, extract
@@ -123,6 +134,21 @@ class CorrectionError(ValueError):
     def __init__(self, errors: list[tuple[str | None, str]]):
         self.errors = errors
         super().__init__("; ".join(f"{f}: {m}" if f else m for f, m in errors))
+
+
+class ApprovalBlocked(RuntimeError):
+    """The invoice has problems that need an override note to approve it anyway."""
+
+    def __init__(self, blockers: list[Blocker]):
+        self.blockers = blockers
+        super().__init__("; ".join(b.message for b in blockers))
+
+
+@dataclass(frozen=True)
+class ReviewInfo:
+    review: Review
+    blockers: list[Blocker]  # what stands in the way of approving, while it waits for review
+    events: list[Event]
 
 
 class JobManager:
@@ -272,6 +298,68 @@ class JobManager:
         except Exception:  # a failure here must never fail the extraction or a correction
             log.exception("could not index invoice %s", job.id)
 
+    def _log_invoice(self, job: Job, kind: str, detail: dict | None = None) -> None:
+        if self.is_invoice(job):
+            self.invoices.log(job.id, kind, detail)
+
+    def require_editable(self, job: Job) -> None:
+        """Approved and rejected invoices are locked: reopen one to change it."""
+        review = self.invoices.review(job.id) if self.is_invoice(job) else None
+        if review is not None and review.status != NEEDS_REVIEW:
+            raise RuntimeError(f"this invoice is {review.status}: reopen it to make changes")
+
+    def review(self, job: Job) -> ReviewInfo | None:
+        """Status, blockers and history of an indexed invoice job; None for any other job."""
+        if not self.is_invoice(job):
+            return None
+        review = self.invoices.review(job.id)
+        if review is None:
+            return None
+        return ReviewInfo(
+            review,
+            self._blockers(job) if review.status == NEEDS_REVIEW else [],
+            self.invoices.events(job.id),
+        )
+
+    def _blockers(self, job: Job) -> list[Blocker]:
+        current = self.result(job)
+        if current is None:
+            return []
+        return find_blockers(check_invoice(current.result.data), self.invoices.duplicates(job.id))
+
+    def _require_review(self, job: Job, *allowed: str) -> Review:
+        review = self.invoices.review(job.id) if self.is_invoice(job) else None
+        if review is None:
+            raise RuntimeError("not an invoice job with extracted data")
+        if review.status not in allowed:
+            raise RuntimeError(f"this invoice is {review.status}")
+        return review
+
+    def approve(self, job: Job, override_note: str | None = None) -> None:
+        """Approve an invoice. Blockers need ``override_note``; without it ApprovalBlocked is raised."""
+        with self._correct_lock:  # no correction may slip in between the check and the approval
+            self._require_review(job, NEEDS_REVIEW)
+            blockers = self._blockers(job)
+            note = (override_note or "").strip() or None
+            if blockers and note is None:
+                raise ApprovalBlocked(blockers)
+            detail = {"overrode": [b.message for b in blockers]} if blockers else None
+            self.invoices.set_status(job.id, APPROVED, "approved", note, detail)
+
+    def reject(self, job: Job, reason: str) -> None:
+        reason = reason.strip()
+        if not reason:
+            raise ValueError("say why the invoice is rejected")
+        with self._correct_lock:
+            self._require_review(job, NEEDS_REVIEW)
+            self.invoices.set_status(job.id, REJECTED, "rejected", reason)
+
+    def reopen(self, job: Job) -> None:
+        """Put an approved or rejected invoice back to waiting for review."""
+        with self._correct_lock:
+            self._require_review(job, APPROVED, REJECTED)
+            self.invoices.set_status(job.id, NEEDS_REVIEW, "reopened")
+
     def invoice_links(self, job: Job) -> tuple[VendorLink, list[Duplicate]] | None:
         """Vendor and look-alike invoices; None unless this is an indexed invoice job."""
         if not self.is_invoice(job):
@@ -310,6 +398,7 @@ class JobManager:
         """
         changes = list(dict(changes).items())  # the last change of a field wins
         with self._correct_lock:  # validation must see the latest data
+            self.require_editable(job)
             current = self._current(job)
             schema = self._schema(job)
             fillable = {e.field for e in current.empty_fields}
@@ -344,6 +433,7 @@ class JobManager:
                 raise CorrectionError(errors or [(None, _short(e))]) from e
 
             now = _now()
+            made = []
             for field, value in changes:
                 # Keep the schema's coerced form, e.g. "410.5" -> 410.5 for a number field.
                 found_clean, coerced = resolve(cleaned, field)
@@ -354,16 +444,22 @@ class JobManager:
                 same = value == original and type(value) is type(original)
                 action = "revert" if same else "set"  # back to the extracted value: no correction left
                 self.store.add_correction(job.id, field, action, old, value, now)
+                made.append({"field": field, "from": old, "to": value})
             self._index_invoice(job)
+            self._log_invoice(job, "corrected", {"changes": made})
 
     def revert(self, job: Job, field: str) -> bool:
         with self._correct_lock:
+            self.require_editable(job)
             current = self._current(job)
             correction = next((c for c in current.corrections if c.field == field), None)
             if correction is None:
                 return False
             self.store.add_correction(job.id, field, "revert", correction.value, correction.original_value, _now())
             self._index_invoice(job)
+            self._log_invoice(
+                job, "corrected", {"changes": [{"field": field, "from": correction.value, "to": correction.original_value}]}
+            )
             return True
 
     def _current(self, job: Job) -> CorrectedResult:

@@ -553,8 +553,12 @@ def test_other_jobs_have_no_invoice_checks(api, invoice_pdf):
 # --- vendors and duplicate invoices --------------------------------------------------------
 
 
-def invoice_reply(number="INV-1", total=410.0, date="2026-11-12", vendor="Steel Co", tax_id=None, currency="EUR"):
+def invoice_reply(
+    number="INV-1", total=410.0, date="2026-11-12", vendor="Steel Co", tax_id=None, currency="EUR", due=None
+):
     data = {"invoice_number": number, "invoice_date": date, "total": total, "currency": currency, "line_items": []}
+    if due:
+        data["due_date"] = due
     if vendor or tax_id:
         data["seller"] = {"name": vendor, "tax_id": tax_id}
     return {"data": data, "sources": []}
@@ -722,3 +726,185 @@ def test_invoices_finished_before_indexing_are_indexed_on_startup(base_settings,
         assert after["duplicates"] == before["duplicates"] == [
             {**before["duplicates"][0], "job_id": a["id"]},
         ]
+
+
+# --- review: approve, reject, reopen, the queue ----------------------------------------------
+
+
+def post(client, job_id, action, **body):
+    return client.post(f"/jobs/{job_id}/{action}", json=body or None)
+
+
+def kinds(job) -> list[str]:
+    return [e["kind"] for e in job["review"]["events"]]
+
+
+def test_a_new_invoice_waits_for_review_and_can_be_approved(api, invoice_pdf):
+    client, _ = api
+    job = invoice(api, invoice_pdf)
+    assert job["review"]["status"] == "needs_review" and job["review"]["blockers"] == []
+    assert kinds(job) == ["extracted"]
+
+    approved = post(client, job["id"], "approve").json()
+    assert approved["review"]["status"] == "approved" and approved["review"]["decided_at"]
+    assert kinds(approved) == ["extracted", "approved"]
+    assert post(client, job["id"], "approve").status_code == 409  # already decided
+
+
+def test_approval_locks_the_invoice_until_it_is_reopened(api, invoice_pdf):
+    client, _ = api
+    a = invoice(api, invoice_pdf, number="1")
+    b = invoice(api, invoice_pdf, number="1")
+    post(client, a["id"], "approve", override_note="same invoice")  # blocked by b: needs the note
+    jid = a["id"]
+    assert save(client, jid, {"invoice_number": "2"}).status_code == 409
+    assert client.delete(f"/jobs/{jid}/corrections", params={"field": "invoice_number"}).status_code == 409
+    assert client.put(f"/jobs/{jid}/vendor", json={"name": "Other"}).status_code == 409
+    assert client.put(f"/jobs/{jid}/duplicates/{b['id']}/dismissal").status_code == 409
+    assert "approved" in save(client, jid, {"invoice_number": "2"}).json()["detail"]
+
+    assert post(client, jid, "reopen").json()["review"]["status"] == "needs_review"
+    assert save(client, jid, {"invoice_number": "2"}).status_code == 200
+    assert post(client, jid, "reopen").status_code == 409  # not decided
+
+
+def test_failed_checks_block_approval_unless_overridden_with_a_note(api, invoice_pdf):
+    client, _ = api
+    job = invoice(api, invoice_pdf, vendor=None)  # no seller name: a required field
+    (blocker,) = job["review"]["blockers"]
+    assert blocker["kind"] == "check" and blocker["fields"] == ["seller.name"]
+
+    r = post(client, job["id"], "approve")
+    assert r.status_code == 409
+    assert r.json()["detail"][0]["type"] == "blocked" and "seller name" in r.json()["detail"][0]["msg"]
+    assert post(client, job["id"], "approve", override_note="   ").status_code == 409  # a blank note is no note
+
+    done = post(client, job["id"], "approve", override_note="Vendor name is blank on the original").json()
+    assert done["review"]["status"] == "approved"
+    assert done["review"]["note"] == "Vendor name is blank on the original"
+    approved = done["review"]["events"][-1]
+    assert approved["kind"] == "approved" and "seller name" in approved["detail"]["overrode"][0]
+
+    # Filling in the field clears the blocker, so no note is needed.
+    other = invoice(api, invoice_pdf, number="2", vendor=None)
+    save(client, other["id"], {"seller.name": "Steel Co"})
+    assert client.get(f"/jobs/{other['id']}").json()["review"]["blockers"] == []
+    assert post(client, other["id"], "approve").status_code == 200
+
+
+def test_an_undismissed_exact_duplicate_blocks_approval(api, invoice_pdf):
+    client, _ = api
+    a = invoice(api, invoice_pdf, number="42")
+    b = invoice(api, invoice_pdf, number="42")
+    (blocker,) = client.get(f"/jobs/{b['id']}").json()["review"]["blockers"]
+    assert blocker["kind"] == "duplicate" and a["filename"] in blocker["message"]
+    assert post(client, b["id"], "approve").status_code == 409
+
+    client.put(f"/jobs/{b['id']}/duplicates/{a['id']}/dismissal")  # looked at: not a duplicate
+    assert client.get(f"/jobs/{b['id']}").json()["review"]["blockers"] == []
+    assert post(client, b["id"], "approve").status_code == 200
+    # A likely or possible duplicate never blocks.
+    c = invoice(api, invoice_pdf, number="43", total=410.0)
+    assert duplicates(client, c["id"])[a["id"]] == "likely"
+    assert post(client, c["id"], "approve").status_code == 200
+
+
+def test_rejecting_needs_a_reason_and_removes_the_invoice_from_duplicate_checks(api, invoice_pdf):
+    client, _ = api
+    a = invoice(api, invoice_pdf, number="42")
+    b = invoice(api, invoice_pdf, number="42")
+    assert duplicates(client, a["id"]) == {b["id"]: "exact"}
+
+    assert post(client, b["id"], "reject").status_code == 422
+    assert post(client, b["id"], "reject", reason="  ").status_code == 422
+    job = post(client, b["id"], "reject", reason="Sent twice by the vendor").json()
+    assert job["review"]["status"] == "rejected" and job["review"]["note"] == "Sent twice by the vendor"
+    assert kinds(job) == ["extracted", "rejected"]
+    assert duplicates(client, a["id"]) == {}  # a rejected invoice is not compared against
+    assert save(client, b["id"], {"invoice_number": "7"}).status_code == 409
+
+    assert post(client, b["id"], "reopen").status_code == 200
+    assert duplicates(client, a["id"]) == {b["id"]: "exact"}
+
+
+def test_the_history_records_corrections_vendor_changes_and_dismissals(api, invoice_pdf):
+    client, _ = api
+    a = invoice(api, invoice_pdf, number="42")
+    b = invoice(api, invoice_pdf, number="42")
+    save(client, a["id"], {"total": 500})
+    client.delete(f"/jobs/{a['id']}/corrections", params={"field": "total"})
+    client.put(f"/jobs/{a['id']}/vendor", json={"name": "Brand New Ltd"})
+    client.put(f"/jobs/{a['id']}/duplicates/{b['id']}/dismissal")
+    client.delete(f"/jobs/{a['id']}/duplicates/{b['id']}/dismissal")
+    events = client.get(f"/jobs/{a['id']}").json()["review"]["events"]
+    assert [e["kind"] for e in events] == [
+        "extracted", "corrected", "corrected", "vendor_changed", "duplicate_dismissed", "duplicate_restored",
+    ]  # fmt: skip
+    assert events[1]["detail"]["changes"] == [{"field": "total", "from": 410.0, "to": 500.0}]
+    assert events[2]["detail"]["changes"] == [{"field": "total", "from": 500.0, "to": 410.0}]
+    assert events[3]["detail"] == {"vendor": "Brand New Ltd"}
+    assert events[4]["detail"] == {"other": b["filename"]}
+
+
+def test_the_review_endpoints_need_an_invoice_job(api, invoice_pdf):
+    client, factory = api
+    factory.replies.append({"data": {"fields": []}, "sources": []})
+    other = wait(client, submit(client, invoice_pdf, instructions="the PO number").json()["id"])
+    assert other["review"] is None
+    assert post(client, other["id"], "approve").status_code == 409
+    assert post(client, other["id"], "reject", reason="x").status_code == 409
+    assert post(client, other["id"], "reopen").status_code == 409
+    assert post(client, "0" * 32, "approve").status_code == 404
+
+
+def test_the_queue_filters_searches_and_sorts(api, invoice_pdf):
+    client, _ = api
+    a = invoice(api, invoice_pdf, number="A-1", vendor="Steel Co", total=100.0, date="2026-10-01", due="2026-12-01")
+    b = invoice(api, invoice_pdf, number="B-2", vendor="Acme Ltd", total=300.0, date="2026-11-01", due="2026-11-15")
+    c = invoice(api, invoice_pdf, number="C-3", vendor="Zeta Inc", total=200.0, date="2026-09-01")  # no due date
+    post(client, b["id"], "approve")
+    post(client, c["id"], "reject", reason="not ours")
+
+    def queue(**params):
+        r = client.get("/invoices", params=params)
+        assert r.status_code == 200
+        return [i["job_id"] for i in r.json()["items"]]
+
+    assert client.get("/invoices").json()["counts"] == {"needs_review": 1, "approved": 1, "rejected": 1}
+    assert queue(status="needs_review") == [a["id"]] and queue(status="approved") == [b["id"]]
+    assert queue(q="acme") == [b["id"]] and queue(q="c-3") == [c["id"]] and queue(q="zzz") == []
+    assert queue(sort="due") == [b["id"], a["id"], c["id"]]  # soonest first, none last
+    assert queue(sort="date") == [b["id"], a["id"], c["id"]]  # newest invoice date first
+    assert queue(sort="total") == [b["id"], c["id"], a["id"]]
+    assert queue(sort="vendor") == [b["id"], a["id"], c["id"]]
+    assert queue(sort="recent") == [c["id"], b["id"], a["id"]]
+    assert client.get("/invoices", params={"sort": "nonsense"}).status_code == 422
+
+    row = next(i for i in client.get("/invoices").json()["items"] if i["job_id"] == a["id"])
+    assert row | {"created_at": None} == {
+        "job_id": a["id"], "filename": a["filename"], "status": "needs_review", "vendor_id": row["vendor_id"],
+        "vendor_name": "Steel Co", "invoice_number": "A-1", "invoice_date": "2026-10-01", "due_date": "2026-12-01",
+        "total": 100.0, "currency": "EUR", "check_errors": 0, "check_warnings": 0, "created_at": None,
+    }  # fmt: skip
+
+
+def test_the_queue_counts_failed_checks(api, invoice_pdf):
+    client, _ = api
+    job = invoice(api, invoice_pdf, vendor=None, currency="")  # a missing seller (error) and currency (warning)
+    (row,) = client.get("/invoices").json()["items"]
+    assert row["job_id"] == job["id"] and row["check_errors"] == 1 and row["check_warnings"] == 1
+    save(client, job["id"], {"seller.name": "Steel Co"})
+    (row,) = client.get("/invoices").json()["items"]
+    assert row["check_errors"] == 0 and row["check_warnings"] == 1
+
+
+def test_decisions_survive_a_restart(base_settings, invoice_pdf, tmp_path):
+    settings, engine = base_settings
+    settings = with_data_dir(settings, tmp_path)
+    factory = Factory()
+    with TestClient(create_app(settings, factory, engine)) as client:
+        job = invoice((client, factory), invoice_pdf)
+        post(client, job["id"], "approve")
+        before = client.get(f"/jobs/{job['id']}").json()
+    with TestClient(create_app(settings, Factory(), engine)) as client:
+        assert client.get(f"/jobs/{job['id']}").json()["review"] == before["review"]

@@ -17,20 +17,34 @@ interface Props {
   jobId: string
   vendor: VendorLink
   duplicates: Duplicate[]
+  /** Approved or rejected: nothing here can be changed until the invoice is reopened. */
+  locked: boolean
   onJobChange: (job: JobDetail) => void
 }
 
 /** Who an invoice is from, and other invoices that look like it. */
-export function InvoiceLinks({ jobId, vendor, duplicates, onJobChange }: Props) {
+export function InvoiceLinks({ jobId, vendor, duplicates, locked, onJobChange }: Props) {
   return (
     <>
-      <VendorPanel jobId={jobId} link={vendor} onJobChange={onJobChange} />
-      {duplicates.length > 0 && <DuplicatePanel jobId={jobId} duplicates={duplicates} onJobChange={onJobChange} />}
+      <VendorPanel jobId={jobId} link={vendor} locked={locked} onJobChange={onJobChange} />
+      {duplicates.length > 0 && (
+        <DuplicatePanel jobId={jobId} duplicates={duplicates} locked={locked} onJobChange={onJobChange} />
+      )}
     </>
   )
 }
 
-function VendorPanel({ jobId, link, onJobChange }: { jobId: string; link: VendorLink; onJobChange: Props["onJobChange"] }) {
+function VendorPanel({
+  jobId,
+  link,
+  locked,
+  onJobChange,
+}: {
+  jobId: string
+  link: VendorLink
+  locked: boolean
+  onJobChange: Props["onJobChange"]
+}) {
   const [busy, setBusy] = useState(false)
   const [changing, setChanging] = useState(false)
 
@@ -68,7 +82,7 @@ function VendorPanel({ jobId, link, onJobChange }: { jobId: string; link: Vendor
         ) : (
           <span className="text-xs text-muted-foreground">No seller name or tax ID was found on the invoice.</span>
         )}
-        <div className="ml-auto flex gap-2">
+        <div className={cn("ml-auto flex gap-2", locked && "hidden")}>
           {vendor && !link.confirmed && (
             <Button variant="outline" size="xs" disabled={busy} onClick={() => choose({ vendor_id: vendor.id })}>
               {busy ? <Loader2Icon className="animate-spin" /> : <CheckIcon />} Confirm
@@ -80,7 +94,7 @@ function VendorPanel({ jobId, link, onJobChange }: { jobId: string; link: Vendor
         </div>
       </div>
 
-      {suggestion && suggestion.id !== vendor?.id && (
+      {!locked && suggestion && suggestion.id !== vendor?.id && (
         <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
           Similar vendor: <span className="text-foreground">{suggestion.name}</span>. The same company?
           <Button variant="outline" size="xs" disabled={busy} onClick={() => choose({ vendor_id: suggestion.id })}>
@@ -89,7 +103,7 @@ function VendorPanel({ jobId, link, onJobChange }: { jobId: string; link: Vendor
         </div>
       )}
 
-      {changing && <VendorEditor current={vendor?.id} busy={busy} onChoose={choose} />}
+      {!locked && changing && <VendorEditor current={vendor?.id} busy={busy} onChoose={choose} />}
     </div>
   )
 }
@@ -169,10 +183,12 @@ const LEVELS: Record<DuplicateLevel, { label: string; className: string }> = {
 function DuplicatePanel({
   jobId,
   duplicates,
+  locked,
   onJobChange,
 }: {
   jobId: string
   duplicates: Duplicate[]
+  locked: boolean
   onJobChange: Props["onJobChange"]
 }) {
   const [busy, setBusy] = useState<string | null>(null)
@@ -223,7 +239,7 @@ function DuplicatePanel({
                 variant="ghost"
                 size="xs"
                 className="ml-auto"
-                disabled={busy === d.job_id}
+                disabled={busy === d.job_id || locked}
                 onClick={() => dismiss(d.job_id, !d.dismissed)}
               >
                 {d.dismissed ? "Undo: not a duplicate" : "Not a duplicate"}

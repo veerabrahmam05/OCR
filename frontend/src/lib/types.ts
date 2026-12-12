@@ -137,6 +137,59 @@ export interface JobDetail extends JobSummary {
   /** Who the invoice is from, and invoices that look like it; null unless an invoice job with data. */
   vendor: VendorLink | null
   duplicates: Duplicate[] | null
+  /** Approval state and history; null unless an invoice job with data. */
+  review: Review | null
+}
+
+export type ReviewStatus = "needs_review" | "approved" | "rejected"
+
+export interface Blocker {
+  kind: "check" | "duplicate"
+  message: string
+  /** Fields to look at, for a check. */
+  fields: string[]
+}
+
+export interface InvoiceEvent {
+  kind: string
+  detail: Record<string, unknown>
+  created_at: string
+}
+
+export interface Review {
+  status: ReviewStatus
+  /** The reason for a rejection, or why approval went ahead despite blockers. */
+  note: string | null
+  decided_at: string | null
+  /** What stops the invoice being approved without an override note (only while it waits for review). */
+  blockers: Blocker[]
+  /** Oldest first. */
+  events: InvoiceEvent[]
+}
+
+export interface InvoiceRow {
+  job_id: string
+  filename: string
+  status: ReviewStatus
+  vendor_id: number | null
+  vendor_name: string | null
+  invoice_number: string | null
+  invoice_date: string | null
+  due_date: string | null
+  total: number | null
+  currency: string | null
+  /** Failed checks that block approval. */
+  check_errors: number
+  check_warnings: number
+  created_at: string
+}
+
+export type InvoiceSort = "recent" | "due" | "date" | "total" | "vendor"
+
+export interface InvoiceList {
+  items: InvoiceRow[]
+  /** Invoices per status, whatever the filters. */
+  counts: Record<ReviewStatus, number>
 }
 
 export interface VendorRef {

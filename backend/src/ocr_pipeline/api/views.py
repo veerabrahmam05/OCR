@@ -7,7 +7,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
-from ocr_pipeline.api.jobs import CorrectedResult, Job, JobStatus
+from ocr_pipeline.api.jobs import CorrectedResult, Job, JobStatus, ReviewInfo
 from ocr_pipeline.api.options import JobOptions
 from ocr_pipeline.invoices import InvoiceCheck, check_invoice
 from ocr_pipeline.invoices.registry import (
@@ -105,6 +105,68 @@ class VendorChoice(BaseModel):
     name: str | None = Field(None, max_length=300)
 
 
+class BlockerView(BaseModel):
+    """Something that stops the invoice being approved without an override note."""
+
+    kind: Literal["check", "duplicate"]
+    message: str
+    fields: list[str]  # fields to look at, for a check
+
+
+class EventView(BaseModel):
+    kind: str  # extracted, corrected, vendor_changed, duplicate_dismissed, approved, rejected, reopened, ...
+    detail: dict[str, Any]
+    created_at: datetime
+
+
+class ReviewView(BaseModel):
+    status: str  # needs_review | approved | rejected
+    note: str | None  # the reason for a rejection, or why approval went ahead despite blockers
+    decided_at: datetime | None
+    blockers: list[BlockerView]  # only while it waits for review
+    events: list[EventView]  # oldest first
+
+    @classmethod
+    def of(cls, info: ReviewInfo) -> ReviewView:
+        return cls(
+            status=info.review.status,
+            note=info.review.note,
+            decided_at=info.review.decided_at,
+            blockers=[BlockerView(**vars(b)) for b in info.blockers],
+            events=[EventView(**vars(e)) for e in info.events],
+        )
+
+
+class ApprovalRequest(BaseModel):
+    # Needed to approve an invoice that has blockers; it is kept in the invoice's history.
+    override_note: str | None = Field(None, max_length=2000)
+
+
+class RejectionRequest(BaseModel):
+    reason: str = Field(min_length=1, max_length=2000)
+
+
+class InvoiceRowView(BaseModel):
+    job_id: str
+    filename: str
+    status: str
+    vendor_id: int | None
+    vendor_name: str | None
+    invoice_number: str | None
+    invoice_date: str | None
+    due_date: str | None
+    total: float | None
+    currency: str | None
+    check_errors: int  # failed checks that block approval
+    check_warnings: int
+    created_at: datetime
+
+
+class InvoiceList(BaseModel):
+    items: list[InvoiceRowView]
+    counts: dict[str, int]  # invoices per status, whatever the filters
+
+
 class JobDetail(JobSummary):
     options: JobOptions
     document: ExtractedDocument | None
@@ -118,6 +180,7 @@ class JobDetail(JobSummary):
     # Vendor and look-alike invoices; also only for invoice jobs that have data.
     vendor: VendorLinkView | None = None
     duplicates: list[DuplicateView] | None = None
+    review: ReviewView | None = None
 
     @classmethod
     def of(
@@ -127,6 +190,7 @@ class JobDetail(JobSummary):
         result: CorrectedResult | None,
         include_words: bool = False,
         links: tuple[VendorLink, list[Duplicate]] | None = None,
+        review: ReviewInfo | None = None,
     ) -> JobDetail:
         if document is not None and not include_words:
             # Word lists are large and only needed for custom highlighting;
@@ -155,6 +219,7 @@ class JobDetail(JobSummary):
                 else None
             ),
             duplicates=[DuplicateView(**vars(d)) for d in links[1]] if links else None,
+            review=ReviewView.of(review) if review else None,
         )
 
 

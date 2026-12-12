@@ -13,6 +13,7 @@ import { useEffect, useState } from "react"
 
 import { InvoiceChecks } from "@/components/invoice-checks"
 import { InvoiceLinks } from "@/components/invoice-links"
+import { InvoiceReview } from "@/components/invoice-review"
 import { SOURCE_STATUS, SourceDot } from "@/components/status-badges"
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import { Badge } from "@/components/ui/badge"
@@ -29,6 +30,7 @@ import type {
   ExtractionResult,
   InvoiceCheck,
   JobDetail,
+  Review,
   SourceRef,
   SourceStatus,
 } from "@/lib/types"
@@ -44,6 +46,7 @@ interface Props {
   invoiceChecks?: InvoiceCheck[] | null
   vendor?: JobDetail["vendor"]
   duplicates?: JobDetail["duplicates"]
+  review?: Review | null
   selected: SourceRef | null
   onSelect: (source: SourceRef) => void
   onJobChange: (job: JobDetail) => void
@@ -61,6 +64,7 @@ export function DataPanel({
   invoiceChecks,
   vendor,
   duplicates,
+  review,
   selected,
   onSelect,
   onJobChange,
@@ -68,6 +72,8 @@ export function DataPanel({
   const rows = flattenData(result.data)
   const counts = countStatuses(result)
   const byField = new Map(corrections.map((c) => [c.field, c]))
+  // Approved and rejected invoices are locked: reopen one to change it.
+  const locked = !!review && review.status !== "needs_review"
 
   const [drafts, setDrafts] = useState<Map<string, CorrectionValue>>(new Map())
   const [errors, setErrors] = useState<Map<string, string>>(new Map())
@@ -160,6 +166,7 @@ export function DataPanel({
     error: errors.get(field),
     editing: editing === field,
     focused: focused === field,
+    locked,
     onEdit: (on: boolean) => setEditing(on ? field : null),
   })
 
@@ -177,12 +184,20 @@ export function DataPanel({
         ))}
       </div>
 
+      {review && <InvoiceReview jobId={jobId} review={review} hasUnsaved={drafts.size > 0} onJobChange={onJobChange} />}
+
       {invoiceChecks && (
         <InvoiceChecks checks={invoiceChecks} stale={drafts.size > 0} onFocusField={focusField} />
       )}
 
       {vendor && (
-        <InvoiceLinks jobId={jobId} vendor={vendor} duplicates={duplicates ?? []} onJobChange={onJobChange} />
+        <InvoiceLinks
+          jobId={jobId}
+          vendor={vendor}
+          duplicates={duplicates ?? []}
+          locked={locked}
+          onJobChange={onJobChange}
+        />
       )}
 
       {result.conflicts.length > 0 && (
@@ -330,6 +345,7 @@ interface RowProps {
   error?: string
   editing: boolean
   focused: boolean // briefly highlighted after a check pointed to it
+  locked: boolean // the invoice is approved or rejected: values cannot be changed
   source?: SourceRef
   correction?: Correction
   isSelected?: boolean
@@ -422,15 +438,19 @@ function DataRow(p: RowProps) {
                         {p.correction.original_value == null ? "empty" : formatValue(p.correction.original_value)}
                       </TooltipContent>
                     </Tooltip>
-                    <IconButton label="Revert to the extracted value" onClick={() => p.onRevert?.()}>
-                      <Undo2Icon />
-                    </IconButton>
+                    {!p.locked && (
+                      <IconButton label="Revert to the extracted value" onClick={() => p.onRevert?.()}>
+                        <Undo2Icon />
+                      </IconButton>
+                    )}
                   </>
                 )
               )}
-              <IconButton label={p.saved == null ? "Fill in this value" : "Correct this value"} onClick={() => p.onEdit(true)}>
-                <PencilIcon />
-              </IconButton>
+              {!p.locked && (
+                <IconButton label={p.saved == null ? "Fill in this value" : "Correct this value"} onClick={() => p.onEdit(true)}>
+                  <PencilIcon />
+                </IconButton>
+              )}
             </div>
           </>
         )}
