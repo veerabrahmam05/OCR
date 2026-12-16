@@ -81,6 +81,8 @@ export const api = {
   settings: () => request<SettingsView>("/settings"),
   jobs: () => request<JobSummary[]>("/jobs"),
   job: (id: string) => request<JobDetail>(`/jobs/${id}`),
+  /** Process a failed job again from its stored PDF, with the current server settings. */
+  rerun: (id: string) => post<JobDetail>(`/jobs/${id}/rerun`, {}),
   deleteJob: (id: string) => request<void>(`/jobs/${id}`, { method: "DELETE" }),
   createJob: (file: File, options: JobOptions) => {
     const body = new FormData()

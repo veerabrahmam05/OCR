@@ -367,6 +367,18 @@ def create_app(
         vendor, invoices = found
         return VendorDetailView(**vars(vendor), invoices=[VendorInvoiceView(**vars(i)) for i in invoices])
 
+    @app.post("/jobs/{job_id}/rerun", response_model=JobDetail)
+    def rerun_job(job_id: str) -> JobDetail:
+        """Process a failed job again with the current server settings. Same job, same file."""
+        job = get_job(job_id)
+        try:
+            manager.rerun(job)
+        except RuntimeError as e:
+            raise HTTPException(status.HTTP_409_CONFLICT, str(e)) from e
+        except ValueError as e:
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(e)) from e
+        return detail(job)
+
     @app.delete("/jobs/{job_id}", status_code=status.HTTP_204_NO_CONTENT)
     def delete_job(job_id: str) -> Response:
         get_job(job_id)

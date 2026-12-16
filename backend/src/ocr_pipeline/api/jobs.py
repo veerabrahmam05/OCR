@@ -176,14 +176,7 @@ class JobManager:
 
     def submit(self, filename: str, pdf: bytes, options: JobOptions) -> Job:
         job_settings = apply_options(self.settings, options)
-        if options.extract_data:
-            # Fail fast on configuration problems (e.g. no Ollama model, no credentials).
-            try:
-                provider = self.provider_factory(job_settings.llm)
-                if job_settings.llm.page_images != "off":
-                    provider.check_images()
-            except Exception as e:
-                raise ValueError(f"LLM provider {job_settings.llm.provider!r} is not usable: {e}") from e
+        self._check_provider(job_settings, options)
         job = Job(id=uuid.uuid4().hex, filename=filename, options=options, settings=job_settings)
         self.store.write_bytes(job.id, ORIGINAL_PDF, pdf)
         self.store.save_job(job.row())
@@ -191,6 +184,33 @@ class JobManager:
             self._jobs[job.id] = job
         self._pool.submit(self._run, job)
         return job
+
+    def _check_provider(self, job_settings: Settings, options: JobOptions) -> None:
+        """Fail fast on configuration problems (e.g. no Ollama model, no credentials)."""
+        if not options.extract_data:
+            return
+        try:
+            provider = self.provider_factory(job_settings.llm)
+            if job_settings.llm.page_images != "off":
+                provider.check_images()
+        except Exception as e:
+            raise ValueError(f"LLM provider {job_settings.llm.provider!r} is not usable: {e}") from e
+
+    def rerun(self, job: Job) -> None:
+        """Run a failed job again from its stored PDF.
+
+        The job's own options are kept, but they are applied to the server settings as they
+        are now, so a fixed configuration (another default provider, a new tunnel URL) takes
+        effect. Raises RuntimeError unless the job failed, ValueError if the LLM is unusable.
+        """
+        with self._lock:
+            if job.status != JobStatus.FAILED:
+                raise RuntimeError("only a failed job can be processed again")
+            settings = apply_options(self.settings, job.options)
+            self._check_provider(settings, job.options)
+            job.settings = settings
+            self._update(job, status=JobStatus.QUEUED, error=None)
+        self._pool.submit(self._run, job)
 
     def exists(self, job_id: str) -> bool:
         return job_id in self._jobs

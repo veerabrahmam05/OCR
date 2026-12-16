@@ -1,6 +1,6 @@
 "use client"
 
-import { DownloadIcon } from "lucide-react"
+import { DownloadIcon, Loader2Icon, RefreshCwIcon } from "lucide-react"
 import Link from "next/link"
 import { use, useState } from "react"
 
@@ -22,7 +22,7 @@ const STAGES: JobStatus[] = ["queued", "classifying", "extracting_text", "extrac
 
 export function JobView({ params }: { params: Promise<{ id: string }> }) {
   const { id } = use(params)
-  const { data: job, error, setData } = usePolling(
+  const { data: job, error, setData, refresh } = usePolling(
     () => api.job(id),
     1000,
     (j) => !j || !FINISHED.includes(j.status),
@@ -30,6 +30,21 @@ export function JobView({ params }: { params: Promise<{ id: string }> }) {
   )
   const [page, setPage] = useState(1)
   const [selected, setSelected] = useState<SourceRef | null>(null)
+  const [rerunning, setRerunning] = useState(false)
+  const [rerunError, setRerunError] = useState<string | null>(null)
+
+  async function rerun() {
+    setRerunning(true)
+    setRerunError(null)
+    try {
+      setData(await api.rerun(id))
+      refresh() // polling stopped when the job failed: start it again
+    } catch (e) {
+      setRerunError(e instanceof Error ? e.message : "Could not process the job again")
+    } finally {
+      setRerunning(false)
+    }
+  }
 
   if (error && !job) {
     const gone = error instanceof ApiError && error.status === 404
@@ -68,7 +83,14 @@ export function JobView({ params }: { params: Promise<{ id: string }> }) {
       {job.status === "failed" && (
         <Alert variant="destructive">
           <AlertTitle>Extraction failed</AlertTitle>
-          <AlertDescription className="break-words">{job.error}</AlertDescription>
+          <AlertDescription className="flex flex-col items-start gap-2">
+            <span className="break-words">{job.error}</span>
+            {rerunError && <span className="break-words font-medium">{rerunError}</span>}
+            <Button variant="outline" size="sm" disabled={rerunning} onClick={rerun}>
+              {rerunning ? <Loader2Icon className="animate-spin" /> : <RefreshCwIcon />}
+              Process again
+            </Button>
+          </AlertDescription>
         </Alert>
       )}
 

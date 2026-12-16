@@ -1033,3 +1033,51 @@ def test_email_intake_is_off_by_default(api):
     status = client.get("/email").json()
     assert status["enabled"] is False and status["recent"] == [] and status["last_error"] is None
     assert client.post("/email/poll").status_code == 409
+
+
+# --- running a failed job again ----------------------------------------------------------------
+
+
+def test_a_failed_job_can_be_processed_again_and_uses_the_current_settings(api, invoice_pdf):
+    client, factory = api
+    factory.replies.append(LLMRefusal("declined"))
+    failed = wait(client, submit(client, invoice_pdf, schema_name="invoice").json()["id"])
+    assert failed["status"] == "failed" and failed["error"]
+
+    factory.replies.clear()
+    factory.replies.append(invoice_reply(number="INV-9"))
+    r = client.post(f"/jobs/{failed['id']}/rerun")
+    assert r.status_code == 200 and r.json()["error"] is None and r.json()["status"] != "failed"
+    job = wait(client, failed["id"])
+    assert job["status"] == "done" and job["id"] == failed["id"]  # the same job, not a new one
+    assert job["result"]["data"]["invoice_number"] == "INV-9"
+    assert [j["id"] for j in client.get("/jobs").json()].count(failed["id"]) == 1
+    assert client.get("/invoices").json()["counts"]["needs_review"] == 1  # now in the review queue
+
+
+def test_only_failed_jobs_can_be_processed_again(api, invoice_pdf):
+    client, factory = api
+    factory.replies.append(invoice_reply())
+    done = wait(client, submit(client, invoice_pdf, schema_name="invoice").json()["id"])
+    assert client.post(f"/jobs/{done['id']}/rerun").status_code == 409
+    assert client.post(f"/jobs/{'0' * 32}/rerun").status_code == 404
+
+
+def test_processing_again_reports_an_unusable_llm_and_keeps_the_job_failed(base_settings, invoice_pdf, tmp_path):
+    settings, engine = base_settings
+    settings = with_data_dir(settings, tmp_path)
+    factory = Factory()
+    broken = {"on": False}
+
+    def provider(llm):
+        if broken["on"]:
+            raise RuntimeError("no API key")
+        return factory(llm)
+
+    factory.replies.append(LLMRefusal("declined"))
+    with TestClient(create_app(settings, provider, engine)) as client:
+        failed = wait(client, submit(client, invoice_pdf, schema_name="invoice").json()["id"])
+        broken["on"] = True
+        r = client.post(f"/jobs/{failed['id']}/rerun")
+        assert r.status_code == 422 and "no API key" in r.json()["detail"]
+        assert client.get(f"/jobs/{failed['id']}").json()["status"] == "failed"
