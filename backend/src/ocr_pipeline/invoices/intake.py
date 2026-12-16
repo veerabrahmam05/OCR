@@ -161,7 +161,8 @@ class EmailIntake:
                 imported = self._poll()
                 self._last_error = None
             except Exception as e:  # noqa: BLE001 - network, login, parsing: report it, try again next time
-                log.warning("email intake failed: %s", type(e).__name__)
+                # The server's own reply (never the password) goes to the console only, to help debug.
+                log.warning("email intake failed: %s: %s", type(e).__name__, e)
                 self._last_error = _describe(e)
             self._last_poll_at = datetime.now(UTC)
             self._last_imported = imported
